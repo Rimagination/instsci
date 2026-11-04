@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.3.0-blue.svg" alt="Version 0.3.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-%3E%3D3.10-blue.svg" alt="Python >=3.10"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/MCP-compatible-blue.svg" alt="MCP compatible">
@@ -20,7 +20,7 @@ InstSci 是一个面向科研用户和 AI Agent 的论文获取工具。它优�
 - 开放获取优先：Unpaywall、arXiv、OpenAIRE 候选来源；支持 Semantic Scholar 检索与出版社元数据。
 - 机构访问辅助：支持 Shibboleth、OpenAthens、CARSI、WebVPN、EZproxy 等常见路径。
 - 出版社工作流：覆盖 ACM、ACS、AIP、IEEE、IOP、Nature、Oxford、RSC、ScienceDirect、Springer、Wiley 等。
-- 批量下载：可保持可见 CloakBrowser 会话，减少重复登录。
+- 批量下载：可保持可见浏览器会话，减少重复登录。
 - Agent 友好：提供 `instsci-mcp`，可接入支持 MCP 的 AI 工具。
 
 ### 安装
@@ -49,7 +49,29 @@ pip install -e .
 帮我安装这个 mcp 和 skill：https://github.com/Rimagination/instsci
 ```
 
-CloakBrowser 浏览器由 InstSci 缓存在项目内的 `instsci/_browsers/cloakbrowser`，该目录不会提交到 Git。
+选择 `cloakbrowser` 后端时，内核会缓存在项目内的 `instsci/_browsers/cloakbrowser`，该目录不会提交到 Git。
+
+### 浏览器后端
+
+默认使用开源 `patchright`（本地 Chrome 或自带 Chromium）。`cloakbrowser`、`camoufox` 是可选后端；`ego-lite` 通过 CDP 连接你已运行的 [ego lite](https://github.com/citrolabs/ego-lite) 桌面浏览器（macOS/Windows）。
+
+```bash
+instsci browser-doctor
+instsci fetch 10.1038/s41586-020-2649-2 --browser-backend patchright
+instsci fetch 10.1038/s41586-020-2649-2 --browser-backend ego-lite --ego-lite-cdp-url http://127.0.0.1:9351
+instsci papers dois.txt --publisher auto --browser-backend ego-lite --browser-headless false
+```
+
+安装可选后端：
+
+```bash
+pipx inject instsci cloakbrowser   # or: pip install -e ".[cloakbrowser]"
+pipx inject instsci camoufox       # or: pip install -e ".[camoufox]"
+```
+
+ego-lite 需要先在它的设置或启动参数里打开 remote debugging port，例如 `ego-browser --remote-debugging-port=9351`；InstSci 不会杀进程或关闭你已有的 ego lite 窗口。完整说明见 [浏览器后端](docs/browser-backends.md)。
+
+> InstSci 只走开放获取、出版商 API 和你本人的机构订阅渠道，不包含任何灰色源。
 
 ### 快速开始
 
@@ -104,7 +126,7 @@ instsci jobs resume JOB_ID --transient-only
 
 ### 访问与合规
 
-InstSci 不接收你的密码。需要 SSO、2FA、验证码或出版社验证时，请在弹出的 CloakBrowser 中手动完成。HTTP 诊断工具只能作为预检查；最终能否拿到出版社 PDF，应以可见浏览器工作流的结果为准。
+InstSci 不接收你的密码。需要 SSO、2FA、验证码或出版社验证时，请在弹出的浏览器中手动完成。HTTP 诊断工具只能作为预检查；最终能否拿到出版社 PDF，应以可见浏览器工作流的结果为准。
 
 ### 许可证
 
@@ -121,7 +143,7 @@ InstSci is a paper retrieval toolkit for researchers and AI agents. It looks for
 - Open Access first: Unpaywall, arXiv, and OpenAIRE candidates; Semantic Scholar search and publisher metadata.
 - Institutional access support: Shibboleth, OpenAthens, CARSI, WebVPN, EZproxy, and similar routes.
 - Publisher workflows: ACM, ACS, AIP, IEEE, IOP, Nature, Oxford, RSC, ScienceDirect, Springer, Wiley, and more.
-- Batch downloads with a visible CloakBrowser session to reduce repeated sign-ins.
+- Batch downloads with a visible browser session to reduce repeated sign-ins.
 - Agent-ready MCP server via `instsci-mcp`.
 
 ### Install
@@ -150,7 +172,29 @@ One-line MCP and skill install:
 Install this MCP and skill: https://github.com/Rimagination/instsci
 ```
 
-InstSci caches the CloakBrowser binary inside `instsci/_browsers/cloakbrowser`; that directory is not committed to Git.
+InstSci caches the optional CloakBrowser binary inside `instsci/_browsers/cloakbrowser`; that directory is not committed to Git.
+
+### Browser Backends
+
+The default backend is open-source `patchright` (local Chrome or its bundled Chromium). `cloakbrowser` and `camoufox` are optional extras. `ego-lite` attaches over CDP to a running [ego lite](https://github.com/citrolabs/ego-lite) desktop browser (macOS/Windows).
+
+```bash
+instsci browser-doctor
+instsci fetch 10.1038/s41586-020-2649-2 --browser-backend patchright
+instsci fetch 10.1038/s41586-020-2649-2 --browser-backend ego-lite --ego-lite-cdp-url http://127.0.0.1:9351
+instsci papers dois.txt --publisher auto --browser-backend ego-lite --browser-headless false
+```
+
+Install optional backends:
+
+```bash
+pipx inject instsci cloakbrowser   # or: pip install -e ".[cloakbrowser]"
+pipx inject instsci camoufox       # or: pip install -e ".[camoufox]"
+```
+
+ego lite must expose its remote debugging port first, for example `ego-browser --remote-debugging-port=9351`. InstSci never kills ego lite or closes your existing windows. See [Browser backends](docs/browser-backends.md) for details.
+
+> InstSci only uses Open Access, publisher APIs, and your own institutional entitlement. It contains no grey sources.
 
 ### Quick Start
 
@@ -191,9 +235,9 @@ Known transient publisher failures receive one sequential retry pass after a 30-
 
 Generic fetching falls back to OpenAIRE Graph API v3 when Unpaywall does not yield sufficient text. Candidates must match the DOI and carry instance-level Open Access rights. Up to five candidates pass through the existing OA pipeline, byte validation and DOI/title matching. HTTP metadata requests respect bounded `Retry-After` waits. Publisher-specific `papers` runs keep their browser route.
 
-InstSci never asks for your password. When SSO, 2FA, CAPTCHA, or publisher verification appears, complete it manually in the visible CloakBrowser window. HTTP diagnostics are preflight checks only; final publisher PDF availability should come from a visible browser-backed workflow.
+InstSci never asks for your password. When SSO, 2FA, CAPTCHA, or publisher verification appears, complete it manually in the visible browser window. HTTP diagnostics are preflight checks only; final publisher PDF availability should come from a visible browser-backed workflow.
 
-Login persistence is local. InstSci reuses the persistent CloakBrowser profile directory and the long-lived publisher broker so cookies, localStorage, IndexedDB, cache, and live browser state can survive normal batch work. It also remembers the latest configured subscription institution name and optional Chinese/English aliases in local config so later closed-access runs do not ask again.
+Login persistence is local. InstSci reuses the persistent browser profile directory and the long-lived publisher broker so cookies, localStorage, IndexedDB, cache, and live browser state can survive normal batch work. It also remembers the latest configured subscription institution name and optional Chinese/English aliases in local config so later closed-access runs do not ask again.
 
 InstSci does not store your institution password, and exported cookie files are not treated as a complete login state. Runtime state such as `config.json`, `cookies.json`, `chrome-profile/`, `carsi_cookies/`, broker queues, and `runs/` output should remain local and is ignored by Git.
 

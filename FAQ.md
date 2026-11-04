@@ -77,3 +77,7 @@ instsci config-cmd --access-url https://your-school-access.example.edu.cn
 ```bash
 claude mcp add instsci -- instsci-mcp
 ```
+
+## 9. 浏览器后端怎么选？ego-lite 怎么接？
+
+默认使用开源的 `patchright`；`cloakbrowser` / `camoufox` 是可选 extras，只有在需要对应引擎时再装。`ego-lite` 走 CDP：先在 ego lite 的设置或启动参数里打开 remote debugging port（例如 `--remote-debugging-port=9351`），再用 `--browser-backend ego-lite --ego-lite-cdp-url http://127.0.0.1:9351`，或写入 `config-cmd`。`instsci browser-doctor` 会显示当前后端和 ego-lite 连接状态。完整说明见 [浏览器后端](docs/browser-backends.md)。

@@ -244,7 +244,7 @@ class PaperFetcher:
                 self._save_cache(pdf_paper)
                 return pdf_paper
 
-        # Step 6: Try the profile-driven visible CloakBrowser PDF workflow.
+        # Step 6: Try the profile-driven visible browser PDF workflow.
         if doi and not paper.pdf_path:
             browser_paper = self._try_browser_pdf_download(doi, url, paper)
             _record_paper_attempt("browser_pdf", browser_paper)
@@ -582,14 +582,14 @@ class PaperFetcher:
         return None
 
     def _try_browser_pdf_download(self, doi: str, resolved_url: str, paper: Paper) -> Paper | None:
-        """Delegate browser PDF capture to the profile-driven CloakBrowser workflow."""
+        """Delegate browser PDF capture to the profile-driven browser workflow."""
         profile = infer_publisher_profile_from_url(resolved_url) or infer_publisher_profile(doi)
         if profile is None:
             return None
 
         from .publisher_batch import PaperRecord, PublisherBatchDownloader, safe_name
 
-        logger.info("Trying profile-driven CloakBrowser PDF workflow: %s", profile.name)
+        logger.info("Trying profile-driven browser PDF workflow: %s", profile.name)
         run_dir = Path(self.config.cache_dir) / "browser_pdf" / safe_name(doi)
         downloader = PublisherBatchDownloader(
             self.config,
@@ -605,21 +605,21 @@ class PaperFetcher:
                 target_verified=1,
             )
         except ImportError as exc:
-            logger.warning("CloakBrowser workflow unavailable: %s", exc)
+            logger.warning("browser workflow unavailable: %s", exc)
             return None
         except Exception as exc:
-            logger.warning("CloakBrowser workflow failed: %s", exc)
+            logger.warning("browser workflow failed: %s", exc)
             return None
 
         manifest_json = Path(summary.get("manifest") or run_dir / "complete" / "manifest.csv").with_suffix(".json")
         if not manifest_json.exists():
-            logger.info("CloakBrowser workflow did not write a complete manifest: %s", manifest_json)
+            logger.info("browser workflow did not write a complete manifest: %s", manifest_json)
             return None
 
         try:
             manifest = json.loads(manifest_json.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as exc:
-            logger.warning("Failed to read CloakBrowser manifest: %s", exc)
+            logger.warning("Failed to read browser manifest: %s", exc)
             return None
 
         item = next(
@@ -633,21 +633,21 @@ class PaperFetcher:
             None,
         )
         if not item:
-            logger.info("CloakBrowser workflow did not verify a PDF for %s", doi)
+            logger.info("browser workflow did not verify a PDF for %s", doi)
             return None
 
         pdf_path = Path(str(item["pdf_path"]))
         if not pdf_path.exists():
-            logger.info("CloakBrowser manifest PDF path is missing: %s", pdf_path)
+            logger.info("browser manifest PDF path is missing: %s", pdf_path)
             return None
         try:
             pdf_bytes = pdf_path.read_bytes()
         except OSError as exc:
-            logger.warning("Failed to read CloakBrowser PDF path %s: %s", pdf_path, exc)
+            logger.warning("Failed to read browser PDF path %s: %s", pdf_path, exc)
             return None
         if not is_plausible_pdf_bytes(pdf_bytes):
             logger.info(
-                "CloakBrowser manifest path is not a PDF: %s (%s)",
+                "browser manifest path is not a PDF: %s (%s)",
                 pdf_path,
                 describe_non_pdf_bytes(pdf_bytes),
             )

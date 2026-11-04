@@ -10,18 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
-try:
-    from .cloakbrowser_compat import (
-        ensure_browser_python_supported,
-        prepare_cloakbrowser_runtime,
-    )
-    prepare_cloakbrowser_runtime()
-    from cloakbrowser import launch
-    _HAS_CLOAKBROWSER = True
-except ImportError:
-    launch = None  # type: ignore[assignment]
-    _HAS_CLOAKBROWSER = False
-
+from . import browser_backend
 from .config import Config
 from .institution_identity import institution_aliases
 from .session_store import CookieStore
@@ -193,16 +182,12 @@ class CARSIClient:
         return False
 
     def _browser_login(self, publisher: str) -> bool:
-        """Login via CARSI using CloakBrowser to automate the SSO flow.
+        """Login via CARSI using a visible browser to automate the SSO flow.
 
         Opens the publisher's institutional login page, searches for the user's
         university, and waits for them to complete SSO authentication.
         Cookies are automatically captured and saved.
         """
-        if not _HAS_CLOAKBROWSER:
-            logger.error("cloakbrowser not installed. Run: pip install cloakbrowser")
-            return False
-
         cfg = self._publisher_configs.get(publisher)
         if not cfg:
             logger.error("Unknown publisher: %s", publisher)
@@ -220,11 +205,12 @@ class CARSIClient:
 
         browser = None
         try:
-            prepare_cloakbrowser_runtime()
-            ensure_browser_python_supported()
-            browser = launch(
-                headless=False, humanize=True,
+            browser = browser_backend.launch(
+                headless=False,
+                humanize=bool(getattr(self.config, "browser_humanize", True)),
                 args=["--disable-features=CrossOriginOpenerPolicy"],
+                config=self.config,
+                launch_if_needed=bool(getattr(self.config, "ego_lite_auto_launch", False)),
             )
             context = browser.new_context()
             page = context.new_page()

@@ -4,10 +4,17 @@ This document records the boundaries of the current checkout. The earlier
 execution-layer design can be found at Git revision `a24cad5`; commands and
 features described there must be checked against the current CLI before use.
 
+## Backends
+
+The runtime is selected by `browser_backend`: `patchright` (default),
+`cloakbrowser`, `camoufox`, or `ego-lite` over CDP. All backends expose the same
+`launch()` / `launch_persistent_context()` Playwright sync contract. See
+[`browser-backends.md`](browser-backends.md) for setup and lifecycle rules.
+
 ## Runtime ownership
 
 - `PublisherBatchDownloader` owns publisher navigation, capture, diagnostics,
-  and PDF verification in the visible CloakBrowser runtime.
+  and PDF verification in the visible configured browser runtime.
 - The default `papers` and `publisher-batch` routes submit to a long-lived
   publisher broker. `run_records_with_context` reuses its existing context.
 - Standalone `run_records` owns the contexts it launches and closes them.
@@ -38,6 +45,6 @@ its selected records actually run. Complete login or verification in the
 visible browser before resuming human-action records.
 
 This policy controls retry scheduling. It does not solve verification prompts,
-add a second browser runtime, or certify publisher access. Local mocked tests
-cover scheduling, context identity and recovery selection; actual access
+bypass the configured browser backend, or certify publisher access. Local mocked
+tests cover scheduling, context identity and recovery selection; actual access
 checks still follow `AGENTS.md`.

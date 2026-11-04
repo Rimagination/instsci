@@ -1,6 +1,6 @@
 """Long-lived publisher browser session broker.
 
-The broker keeps one CloakBrowser context alive per publisher/profile and
+The broker keeps one browser context alive per publisher/profile and
 accepts DOI batch jobs through a small file queue. It intentionally stores no
 cookie values in the broker state.
 """
@@ -124,6 +124,10 @@ def start_broker_process(
     institution: str,
     ttl_seconds: int,
     cwd: str | Path,
+    browser_backend: str = "",
+    browser_headless: bool = False,
+    ego_lite_cdp_url: str = "",
+    ego_lite_executable: str = "",
 ) -> subprocess.Popen[Any]:
     root = broker_dir(publisher)
     root.mkdir(parents=True, exist_ok=True)
@@ -144,6 +148,14 @@ def start_broker_process(
         "--ttl",
         str(ttl_seconds),
     ]
+    if browser_backend:
+        args += ["--browser-backend", browser_backend]
+    if browser_headless:
+        args.append("--browser-headless")
+    if ego_lite_cdp_url:
+        args += ["--ego-lite-cdp-url", ego_lite_cdp_url]
+    if ego_lite_executable:
+        args += ["--ego-lite-executable", ego_lite_executable]
     return subprocess.Popen(
         args,
         cwd=str(cwd),

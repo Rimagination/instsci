@@ -34,11 +34,10 @@ class CloakBrowserCompatTests(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=True):
             cache_dir = configure_builtin_cloakbrowser(create_dir=False)
-
-        self.assertEqual(os.environ["CLOAKBROWSER_CACHE_DIR"], str(cache_dir))
-        self.assertIn("instsci", cache_dir.parts)
-        self.assertEqual(cache_dir.parts[-2:], ("_browsers", "cloakbrowser"))
-        self.assertTrue(cache_dir.is_absolute())
+            self.assertEqual(os.environ["CLOAKBROWSER_CACHE_DIR"], str(cache_dir))
+            self.assertIn("instsci", cache_dir.parts)
+            self.assertEqual(cache_dir.parts[-2:], ("_browsers", "cloakbrowser"))
+            self.assertTrue(cache_dir.is_absolute())
 
     def test_respects_explicit_cloakbrowser_cache_override(self):
         from instsci.cloakbrowser_compat import configure_builtin_cloakbrowser
@@ -51,7 +50,8 @@ class CloakBrowserCompatTests(unittest.TestCase):
 
     def test_project_has_no_legacy_browser_references(self):
         root = Path(__file__).resolve().parents[1]
-        legacy_names = ("camo" + "fox", "camou" + "fox")
+        # The old typo (without the "u") is forbidden; camoufox is supported now.
+        legacy_names = ("camo" + "fox",)
         offenders = find_project_reference_offenders(root, legacy_names)
 
         self.assertEqual(offenders, [])
@@ -67,7 +67,8 @@ class CloakBrowserCompatTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertIn('"cloakbrowser>=0.3.31"', pyproject)
+        self.assertIn('"patchright>=1.61"', pyproject)
+        self.assertIn('cloakbrowser = ["cloakbrowser>=0.5.9,<0.7"]', pyproject)
 
 
 if __name__ == "__main__":

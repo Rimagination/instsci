@@ -104,7 +104,7 @@ def _format_policy_markdown(policy: dict[str, Any]) -> str:
         f"- Final publisher PDF verdict requires: {policy.get('final_pdf_verdict_requires', '')}",
         f"- Institution resolution order: {', '.join(resolution)}",
         "",
-        "Use this as MCP context only. Closed-access publisher PDF verdicts still require the visible CloakBrowser workflow.",
+        "Use this as MCP context only. Closed-access publisher PDF verdicts still require the visible browser workflow.",
     ]
     return "\n".join(lines)
 
@@ -184,7 +184,7 @@ async def get_institutional_identity_policy(format: str = "json") -> str:
     """Return InstSci's institutional access route policy for MCP clients.
 
     Use this before planning closed-access publisher PDF work. The policy tells
-    clients how to choose an institution route and when visible CloakBrowser
+    clients how to choose an institution route and when visible browser
     evidence is required.
 
     Args:
@@ -233,8 +233,8 @@ async def get_publisher_browser_verification_matrix(
 ) -> str:
     """Return browser-backed publisher PDF verification results.
 
-    The matrix records prior visible CloakBrowser evidence. New final verdicts
-    still require a fresh visible CloakBrowser workflow for the current DOI/run.
+    The matrix records prior visible browser evidence. New final verdicts
+    still require a fresh visible browser workflow for the current DOI/run.
 
     Args:
         publisher: Optional publisher key, display name, or alias.
@@ -268,8 +268,9 @@ async def plan_publisher_pdf_workflow(
     institution: str = "",
     output: str = "runs/papers",
     format: str = "json",
+    browser_backend: str = "",
 ) -> str:
-    """Plan the visible CloakBrowser workflow for closed-access publisher PDFs.
+    """Plan the visible browser workflow for closed-access publisher PDFs.
 
     This tool does not download PDFs. It returns the command and guardrails a
     client should use to start InstSci's visible browser-backed workflow.
@@ -280,7 +281,11 @@ async def plan_publisher_pdf_workflow(
         institution: Subscription institution search text. If empty, config is checked.
         output: Run output directory.
         format: Output format - "json" (default) or "markdown".
+        browser_backend: Optional backend override (patchright, cloakbrowser,
+            camoufox, ego-lite). Empty uses the configured default.
     """
+    from . import browser_backend as backend_module
+
     if not doi_file.strip():
         payload = {
             "status": "doi_file_required",
@@ -291,6 +296,9 @@ async def plan_publisher_pdf_workflow(
 
     policy = load_institutional_identity_policy()
     config = Config.load()
+    if browser_backend.strip():
+        config.browser_backend = browser_backend.strip()
+    backend_info = backend_module.browser_info(config)
     if institution.strip():
         resolved_institution = institution.strip()
         institution_source = "explicit"
@@ -312,6 +320,8 @@ async def plan_publisher_pdf_workflow(
             "--output",
             output,
         ]
+        if browser_backend.strip():
+            argv += ["--browser-backend", browser_backend.strip()]
     else:
         try:
             publisher_arg = _publisher_key(publisher_value)
@@ -319,7 +329,7 @@ async def plan_publisher_pdf_workflow(
             payload = _unknown_publisher_payload(publisher_value)
             payload.update(
                 {
-                    "workflow": "visible_cloakbrowser",
+                    "workflow": "visible_browser",
                     "evidence_standard": "browser verified",
                     "next_action": "Choose one of the known publisher profile keys or use publisher=auto.",
                 }
@@ -337,19 +347,22 @@ async def plan_publisher_pdf_workflow(
             "--output",
             output,
         ]
+        if browser_backend.strip():
+            argv += ["--browser-backend", browser_backend.strip()]
 
     command = _command_from_argv(argv)
     status = "ready" if resolved_institution else "institution_required"
     next_action = (
-        "Run the command in a visible desktop session and keep CloakBrowser open for SSO, 2FA, CAPTCHA, and PDF verification."
+        "Run the command in a visible desktop session and keep the browser open for SSO, 2FA, CAPTCHA, and PDF verification."
         if resolved_institution
         else "Ask the user for their own subscription institution, then rerun with --institution. Do not use a hard-coded default."
     )
     payload = {
         "status": status,
-        "workflow": "visible_cloakbrowser",
+        "workflow": "visible_browser",
         "workflow_command": workflow_command,
-        "requires_visible_cloakbrowser": True,
+        "requires_visible_browser": True,
+        "browser_backend": backend_info,
         "evidence_standard": "browser verified",
         "http_preflight_scope": "MCP planning, DOI resolution, requests, curl, and publisher-doctor are HTTP preflight only.",
         "final_pdf_verdict_requires": policy.get("final_pdf_verdict_requires"),

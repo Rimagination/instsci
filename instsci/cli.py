@@ -46,6 +46,25 @@ def _setup_logging(verbose: bool = False):
     )
 
 
+def _apply_browser_flags(
+    cfg: Config,
+    *,
+    browser_backend: str = "",
+    browser_headless: bool = False,
+    ego_lite_cdp_url: str = "",
+    ego_lite_executable: str = "",
+) -> None:
+    """Apply per-command browser overrides without persisting them."""
+    if browser_backend:
+        cfg.browser_backend = browser_backend
+    if browser_headless:
+        cfg.browser_headless = True
+    if ego_lite_cdp_url:
+        cfg.ego_lite_cdp_url = ego_lite_cdp_url
+    if ego_lite_executable:
+        cfg.ego_lite_executable = ego_lite_executable
+
+
 def _ensure_email(config: Config):
     """Prompt user to set email if not configured (needed for Unpaywall)."""
     if not config.email:
@@ -253,6 +272,10 @@ def _ensure_session_broker(
             institution=institution,
             ttl_seconds=broker_ttl,
             cwd=Path.cwd(),
+            browser_backend=cfg.browser_backend,
+            browser_headless=bool(cfg.browser_headless),
+            ego_lite_cdp_url=cfg.ego_lite_cdp_url,
+            ego_lite_executable=cfg.ego_lite_executable,
         )
         deadline = time.time() + 30
         while time.time() < deadline and not session_broker.broker_is_running(broker_publisher):
@@ -550,10 +573,21 @@ def fetch(
     text_only: bool = typer.Option(False, "--text-only", "-t", help="Output only plain text (minimal tokens)."),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass cache."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Browser backend: patchright, cloakbrowser, camoufox, ego-lite."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="ego lite executable for optional auto-launch."),
 ):
     """Fetch a single paper by DOI or URL."""
     _setup_logging(verbose)
     config = Config.load()
+    _apply_browser_flags(
+        config,
+        browser_backend=browser_backend,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     _ensure_email(config)
     if output:
         config.output_dir = output
@@ -688,7 +722,7 @@ def est_batch(
     attempt_cache: str = typer.Option("", "--attempt-cache", help="JSONL attempt cache path. Defaults to attempts.jsonl in the run directory."),
     skip_attempted: bool = typer.Option(False, "--skip-attempted", help="Skip DOIs already present in the attempt cache."),
 ):
-    """Download recent Environmental Science & Technology articles through ACS/CloakBrowser."""
+    """Download recent Environmental Science & Technology articles through ACS/browser."""
     from .acs_batch import ACSCloakBatchDownloader, fetch_est_records
 
     cfg = Config.load()
@@ -703,7 +737,7 @@ def est_batch(
 
     console.print(f"[green]Found {len(records)} DOI records.[/green]")
     console.print(f"[bold]Output:[/bold] {run_dir}")
-    console.print("[dim]If a CloakBrowser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
+    console.print("[dim]If a browser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
 
     downloader = ACSCloakBatchDownloader(
         cfg,
@@ -735,12 +769,12 @@ def publisher_batch(
     file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
     publisher: str = typer.Option("acs", "--publisher", "-p", help="Publisher profile key, e.g. acs, elsevier, wiley, or ieee."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
-    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent CloakBrowser profile directory."),
+    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent browser profile directory."),
     retry_failed: bool = typer.Option(True, "--retry/--no-retry", help="Retry known transient failures once after a cooldown."),
     institution: str = typer.Option("", "--institution", help="Subscription institution search text. Omit to use configured institution or prompt."),
     login_timeout: int = typer.Option(900, "--login-timeout", help="Seconds to wait for manual SSO/2FA completion."),
     pdf_timeout: int = typer.Option(60, "--pdf-timeout", help="Seconds to wait for each candidate PDF navigation."),
-    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible CloakBrowser profile."),
+    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible browser profile."),
     include_supplementary: bool = typer.Option(False, "--include-supplementary/--no-include-supplementary", help="Also download appendices or supplementary/supporting-information files when available."),
     supplementary_only: bool = typer.Option(False, "--supplementary-only/--no-supplementary-only", help="Download supplementary/supporting files without first capturing the main PDF."),
     supplementary_fast: bool = typer.Option(False, "--supplementary-fast/--no-supplementary-fast", help="Use publisher-specific supplementary shortcuts and shorter attachment waits when available."),
@@ -750,8 +784,12 @@ def publisher_batch(
     broker: bool = typer.Option(True, "--broker/--no-broker", help="Use the long-lived publisher session broker by default."),
     broker_ttl: int = typer.Option(259200, "--broker-ttl", help="Seconds to keep an auto-started broker alive."),
     detach: bool = typer.Option(False, "--detach", help="Submit to the long-lived broker and return immediately."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Browser backend: patchright, cloakbrowser, camoufox, ego-lite."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="ego lite executable for optional auto-launch."),
 ):
-    """Download a DOI list through a named publisher profile and CloakBrowser."""
+    """Download a DOI list through a named publisher profile and browser."""
     from .publisher_batch import PublisherBatchDownloader
     from .publisher_profiles import get_publisher_profile
 
@@ -773,6 +811,13 @@ def publisher_batch(
     cfg = Config.load()
     if browser_profile:
         cfg.chrome_profile_dir = browser_profile
+    _apply_browser_flags(
+        cfg,
+        browser_backend=browser_backend,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     include_supplementary = bool(include_supplementary or supplementary_only)
     carsi_portal_preauth = _normalize_carsi_portal_preauth(
         profile=profile,
@@ -792,7 +837,7 @@ def publisher_batch(
     console.print(f"[bold]Browser profile:[/bold] {cfg.chrome_profile_dir}")
     if supplementary_only:
         console.print("[bold]Supplementary mode:[/bold] attachments only; primary PDF capture is skipped.")
-    console.print("[dim]If a CloakBrowser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
+    console.print("[dim]If a browser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
 
     broker_publisher = _broker_key_for_profile(profile, publisher)
     if detach and not broker:
@@ -901,13 +946,13 @@ def papers(
     file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
     publisher: str = typer.Option("auto", "--publisher", "-p", help="Publisher profile, or 'auto' to infer from DOI prefixes."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
-    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent CloakBrowser profile directory."),
+    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent browser profile directory."),
     institution: str = typer.Option("", "--institution", help="Subscription institution search text. Omit to use configured institution or prompt."),
     login_timeout: int = typer.Option(900, "--login-timeout", help="Seconds to wait for manual SSO/CAPTCHA completion."),
     pdf_timeout: int = typer.Option(90, "--pdf-timeout", help="Seconds to wait for each PDF navigation."),
     post_login_hold: int = typer.Option(0, "--post-login-hold", help="Seconds to keep the authorized article page open before PDF capture."),
     post_run_hold: int = typer.Option(0, "--post-run-hold", help="Seconds to keep the browser page open after capture or failure."),
-    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible CloakBrowser profile."),
+    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible browser profile."),
     include_supplementary: bool = typer.Option(False, "--include-supplementary/--no-include-supplementary", help="Also download appendices or supplementary/supporting-information files when available."),
     supplementary_only: bool = typer.Option(False, "--supplementary-only/--no-supplementary-only", help="Download supplementary/supporting files without first capturing the main PDF."),
     supplementary_fast: bool = typer.Option(False, "--supplementary-fast/--no-supplementary-fast", help="Use publisher-specific supplementary shortcuts and shorter attachment waits when available."),
@@ -916,6 +961,10 @@ def papers(
     broker: bool = typer.Option(True, "--broker/--no-broker", help="Use the long-lived publisher session broker by default."),
     broker_ttl: int = typer.Option(259200, "--broker-ttl", help="Seconds to keep an auto-started broker alive."),
     detach: bool = typer.Option(False, "--detach", help="Submit to the long-lived broker and return immediately."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Browser backend: patchright, cloakbrowser, camoufox, ego-lite."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="ego lite executable for optional auto-launch."),
 ):
     """Recommended browser workflow for closed-access publisher PDFs."""
     from .publisher_batch import PublisherBatchDownloader
@@ -934,6 +983,13 @@ def papers(
     cfg = Config.load()
     if browser_profile:
         cfg.chrome_profile_dir = browser_profile
+    _apply_browser_flags(
+        cfg,
+        browser_backend=browser_backend,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     include_supplementary = bool(include_supplementary or supplementary_only)
     carsi_portal_preauth = _normalize_carsi_portal_preauth(
         profile=profile,
@@ -1279,6 +1335,10 @@ def session_broker_run(
     browser_profile: str = typer.Option("", "--browser-profile"),
     institution: str = typer.Option("", "--institution"),
     ttl: int = typer.Option(259200, "--ttl"),
+    browser_backend: str = typer.Option("", "--browser-backend"),
+    browser_headless: bool = typer.Option(False, "--browser-headless"),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url"),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable"),
 ):
     """Run the long-lived broker loop. Internal command."""
     from .publisher_batch import PaperRecord, PublisherBatchDownloader
@@ -1288,6 +1348,14 @@ def session_broker_run(
     cfg = Config.load()
     if browser_profile:
         cfg.chrome_profile_dir = browser_profile
+    if browser_backend:
+        cfg.browser_backend = browser_backend
+    if browser_headless:
+        cfg.browser_headless = True
+    if ego_lite_cdp_url:
+        cfg.ego_lite_cdp_url = ego_lite_cdp_url
+    if ego_lite_executable:
+        cfg.ego_lite_executable = ego_lite_executable
     institution = institution.strip() or _configured_subscription_institution(cfg)
     if institution:
         institution = _resolve_subscription_institution(cfg, institution, prompt=False)
@@ -1376,6 +1444,26 @@ def session_broker_run(
             context.close()
         except Exception:
             pass
+
+
+@app.command("browser-doctor")
+def browser_doctor(
+    backend: str = typer.Option("", "--backend", help="Probe this backend instead of the configured one."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="Override the ego lite CDP endpoint."),
+):
+    """Report browser backend availability and ego-lite CDP status."""
+    from . import browser_backend
+
+    cfg = Config.load()
+    if backend:
+        cfg.browser_backend = backend
+    if ego_lite_cdp_url:
+        cfg.ego_lite_cdp_url = ego_lite_cdp_url
+    info = browser_backend.browser_info(cfg)
+    info["backends"] = {
+        name: browser_backend.is_available(name, cfg) for name in browser_backend.BACKENDS
+    }
+    console.print(json.dumps(info, indent=2, ensure_ascii=False))
 
 
 @app.command("session-doctor")
@@ -1545,7 +1633,7 @@ def identity_policy(
         f"{webvpn['persistence_limits']['cookie_store']['notes']}"
     )
     console.print(
-        "[yellow]Use visible CloakBrowser:[/yellow] "
+        "[yellow]Use visible browser:[/yellow] "
         "keep the same live context for SSO, CAPTCHA, Cloudflare, and PDF-token flows."
     )
 

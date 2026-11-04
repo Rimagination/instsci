@@ -1,4 +1,4 @@
-"""Profile-driven CloakBrowser batch downloader with retryable machine states."""
+"""Profile-driven browser batch downloader with retryable machine states."""
 
 from __future__ import annotations
 
@@ -330,7 +330,7 @@ class PublisherBatchDownloader:
         attempt_cache: str | Path | None = None,
         skip_attempted: bool = False,
     ) -> dict[str, Any]:
-        """Download records through an already-open CloakBrowser context."""
+        """Download records through an already-open browser context."""
         run_path = Path(run_dir)
         run_path.mkdir(parents=True, exist_ok=True)
         target = target_verified if target_verified and target_verified > 0 else None
@@ -599,29 +599,23 @@ class PublisherBatchDownloader:
             target.mkdir(parents=True, exist_ok=True)
         return target
 
-    def _launch_context(self, profile_dir: str | Path | None = None):
-        from .cloakbrowser_compat import (
-            BrowserPythonUnsupportedError,
-            ensure_browser_python_supported,
-            prepare_cloakbrowser_runtime,
-        )
-
-        prepare_cloakbrowser_runtime()
-        try:
-            ensure_browser_python_supported()
-        except BrowserPythonUnsupportedError as exc:
-            logger.error("Browser workflow unavailable: %s", exc)
-            raise
-        from cloakbrowser import launch_persistent_context
+    def _launch_context(self, profile_dir: str | Path | None = None,
+                        *, require_interactive_browser: bool = False):
+        from . import browser_backend
 
         profile_path = Path(profile_dir) if profile_dir else Path(self.config.chrome_profile_dir)
         profile_path.mkdir(parents=True, exist_ok=True)
-        return launch_persistent_context(
-            user_data_dir=str(profile_path),
-            headless=False,
-            humanize=True,
+        headless = bool(getattr(self.config, "browser_headless", False))
+        if require_interactive_browser:
+            headless = False
+        return browser_backend.launch_persistent_context(
+            str(profile_path),
+            headless=headless,
+            humanize=bool(getattr(self.config, "browser_humanize", True)),
             accept_downloads=True,
             args=["--disable-features=CrossOriginOpenerPolicy"],
+            config=self.config,
+            launch_if_needed=bool(getattr(self.config, "ego_lite_auto_launch", False)),
         )
 
     def _preauthenticate_carsi_portal(self, context: Any) -> bool:
@@ -3668,7 +3662,7 @@ class PublisherBatchDownloader:
             "\u9700\u8981\u4eba\u5de5\u5904\u7406\u3002\n\n"
             f"DOI: {result.doi or 'unknown'}\n"
             f"\u7ad9\u70b9: {host}\n\n"
-            "\u8bf7\u5728\u53ef\u89c1 CloakBrowser \u7a97\u53e3\u4e2d\u5b8c\u6210\u9a8c\u8bc1\uff1b"
+            "\u8bf7\u5728\u53ef\u89c1 browser \u7a97\u53e3\u4e2d\u5b8c\u6210\u9a8c\u8bc1\uff1b"
             "\u5b8c\u6210\u540e\u4e0d\u8981\u5173\u95ed\u6d4f\u89c8\u5668\uff0cInstSci \u4f1a\u7ee7\u7eed\u3002"
         )
         if show_desktop_alert("InstSci \u9700\u8981\u4eba\u5de5\u9a8c\u8bc1", message):
