@@ -11,6 +11,16 @@
 
 [中文](#中文) | [English](#english)
 
+**需要用学校或图书馆权限下载论文 PDF 时**，InstSci 会先查找开放版本。若需要登录，由你在可见浏览器中完成机构认证。
+
+**Academic paper retrieval with institutional access.** InstSci checks for open copies first. If a subscription is required, sign in through your own library in a visible browser. Use the CLI or connect the MCP server to an agent.
+
+安装后先检索并核对 DOI，再选择论文。Try a search before downloading anything.
+
+```bash
+instsci search "perovskite solar cells" --limit 10
+```
+
 ## 中文
 
 InstSci 是一个面向科研用户和 AI Agent 的论文获取工具。它优先查找开放获取全文；遇到需要订阅权限的论文时，会通过可见浏览器复用你自己的学校、图书馆或机构访问权限。
