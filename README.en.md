@@ -2,6 +2,8 @@
   <img src="assets/brand/instsci-logo-ai.png" alt="InstSci" width="720">
 </p>
 
+<div align="center">
+
 [简体中文](./README.md) · **English**
 
 **Academic paper retrieval with institutional access.** InstSci checks for open copies first. If a subscription is required, sign in through your own library in a visible browser. Use the CLI or connect the MCP server to an agent.
@@ -14,6 +16,8 @@
 </p>
 
 [Quick start](#quick-start) · [Offline queues](#lists-and-offline-queues) · [Access and compliance](#access-and-compliance)
+
+</div>
 
 ## Quick Start
 

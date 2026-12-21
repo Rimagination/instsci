@@ -2,6 +2,8 @@
   <img src="assets/brand/instsci-logo-ai.png" alt="InstSci" width="720">
 </p>
 
+<div align="center">
+
 **简体中文** · [English](./README.en.md)
 
 <a id="中文"></a>
@@ -16,6 +18,8 @@
 </p>
 
 [快速开始](#快速开始) · [离线队列](#文献清单与离线队列) · [访问与合规](#访问与合规)
+
+</div>
 
 ## 快速开始
 
