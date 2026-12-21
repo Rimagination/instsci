@@ -4,6 +4,8 @@
 
 <div align="center">
 
+# InstSci
+
 **简体中文** · [English](./README.en.md)
 
 <a id="中文"></a>

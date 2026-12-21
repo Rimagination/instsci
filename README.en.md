@@ -4,6 +4,8 @@
 
 <div align="center">
 
+# InstSci
+
 [简体中文](./README.md) · **English**
 
 **Academic paper retrieval with institutional access.** InstSci checks for open copies first. If a subscription is required, sign in through your own library in a visible browser. Use the CLI or connect the MCP server to an agent.
