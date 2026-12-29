@@ -10,6 +10,7 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
+from rich.text import Text
 from typer.testing import CliRunner
 
 import instsci.config as config_module
@@ -22,73 +23,65 @@ class PublicLanguageTests(unittest.TestCase):
     def setUp(self):
         self.runner = CliRunner()
 
-    def test_cli_help_uses_institutional_access_branding(self):
-        result = self.runner.invoke(app, ["--help"])
+    def _help(self, *command: str) -> str:
+        result = self.runner.invoke(app, [*command, "--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        # Rich can style the two leading dashes separately on CI terminals.
+        return Text.from_ansi(result.output).plain
 
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("instsci", result.output)
-        self.assertIn("institutional access", result.output.lower())
-        self.assertIn("federated-login", result.output)
-        self.assertNotIn("WebVPN", result.output)
-        self.assertNotIn("carsi-login", result.output)
+    def test_cli_help_uses_institutional_access_branding(self):
+        output = self._help()
+        self.assertIn("instsci", output)
+        self.assertIn("institutional access", output.lower())
+        self.assertIn("federated-login", output)
+        self.assertNotIn("WebVPN", output)
+        self.assertNotIn("carsi-login", output)
 
     def test_config_help_prefers_access_url_over_legacy_gateway_option(self):
-        result = self.runner.invoke(app, ["config-cmd", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("--access-url", result.output)
-        self.assertIn("--federated-enable", result.output)
-        self.assertIn("--federated-school", result.output)
-        self.assertNotIn("--webvpn-url", result.output)
-        self.assertNotIn("--carsi-enable", result.output)
+        output = self._help("config-cmd")
+        self.assertIn("--access-url", output)
+        self.assertIn("--federated-enable", output)
+        self.assertIn("--federated-school", output)
+        self.assertNotIn("--webvpn-url", output)
+        self.assertNotIn("--carsi-enable", output)
 
     def test_publisher_batch_help_exposes_profile_selection(self):
-        result = self.runner.invoke(app, ["publisher-batch", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("--publisher", result.output)
-        self.assertIn("--institution", result.output)
-        self.assertIn("profile", result.output.lower())
-        self.assertIn("--carsi-portal", result.output)
-        self.assertIn("resource portal", result.output)
+        output = self._help("publisher-batch")
+        self.assertIn("--publisher", output)
+        self.assertIn("--institution", output)
+        self.assertIn("profile", output.lower())
+        self.assertIn("--carsi-portal", output)
+        self.assertIn("resource portal", output)
 
     def test_papers_help_exposes_recommended_browser_workflow(self):
-        result = self.runner.invoke(app, ["papers", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("recommended", result.output.lower())
-        self.assertIn("--publisher", result.output)
-        self.assertIn("--institution", result.output)
-        self.assertIn("--detach", result.output)
-        self.assertIn("--carsi-portal", result.output)
-        self.assertIn("resource portal", result.output)
+        output = self._help("papers")
+        self.assertIn("recommended", output.lower())
+        self.assertIn("--publisher", output)
+        self.assertIn("--institution", output)
+        self.assertIn("--detach", output)
+        self.assertIn("--carsi-portal", output)
+        self.assertIn("resource portal", output)
 
     def test_jobs_help_exposes_long_running_controls(self):
-        result = self.runner.invoke(app, ["jobs", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("long-running", result.output.lower())
-        self.assertIn("status", result.output)
-        self.assertIn("resume", result.output)
-        self.assertIn("tail", result.output)
+        output = self._help("jobs")
+        self.assertIn("long-running", output.lower())
+        self.assertIn("status", output)
+        self.assertIn("resume", output)
+        self.assertIn("tail", output)
 
     def test_elsevier_setup_help_describes_global_config(self):
-        result = self.runner.invoke(app, ["elsevier-setup", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("global", result.output.lower())
-        self.assertIn("--test-doi", result.output)
-        self.assertIn("does not bind", result.output)
+        output = self._help("elsevier-setup")
+        self.assertIn("global", output.lower())
+        self.assertIn("--test-doi", output)
+        self.assertIn("does not bind", output)
 
     def test_publisher_doctor_help_exposes_reusable_verification_asset(self):
-        result = self.runner.invoke(app, ["publisher-doctor", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("--publisher", result.output)
-        self.assertIn("--output", result.output)
-        self.assertIn("verify", result.output.lower())
-        self.assertIn("HTTP preflight", result.output)
-        self.assertIn("browser", result.output.lower())
+        output = self._help("publisher-doctor")
+        self.assertIn("--publisher", output)
+        self.assertIn("--output", output)
+        self.assertIn("verify", output.lower())
+        self.assertIn("HTTP preflight", output)
+        self.assertIn("browser", output.lower())
 
     def test_agents_requires_builtin_browser_for_publisher_pdf_verdicts(self):
         text = Path("AGENTS.md").read_text(encoding="utf-8")
@@ -115,12 +108,10 @@ class PublicLanguageTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_setup_help_exposes_one_step_environment_setup(self):
-        result = self.runner.invoke(app, ["setup", "--help"])
-
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("--school", result.output)
-        self.assertIn("--check", result.output)
-        self.assertIn("environment", result.output.lower())
+        output = self._help("setup")
+        self.assertIn("--school", output)
+        self.assertIn("--check", output)
+        self.assertIn("environment", output.lower())
 
     def test_setup_configures_school_federated_login_and_directories(self):
         with TemporaryDirectory() as tmp:

@@ -9,7 +9,7 @@ from instsci.paper_input import read_paper_input, write_publisher_queue
 
 def test_scansci_queue_keeps_provenance_ignores_download_routes(tmp_path):
     source = tmp_path / "papers.queue"
-    source.write_text("# identifier\tchannel\toa_url\n10.1002/P\toa\thttps://example.org/?key=private\n"
+    source.write_text("# identifier\tchannel\toa_url\n10.1002/P\toa\thttps://example.org/?key=queue-fixture-secret\n"
                       "10.1002/p\tother\n# unresolved: book title\narXiv:2601.12211\tauto\n", encoding="utf8")
     parsed = read_paper_input(source)
     assert (parsed.total, parsed.duplicates, len(parsed.unresolved)) == (4, 1, 2)
@@ -17,7 +17,7 @@ def test_scansci_queue_keeps_provenance_ignores_download_routes(tmp_path):
     assert parsed.records[0].source_ids == ["scansci:2", "scansci:3"]
     plan = write_publisher_queue(parsed, tmp_path / "out")
     group = tmp_path / "out" / "wiley.csv"
-    assert "private" not in group.read_text(encoding="utf8") + json.dumps(plan)
+    assert "queue-fixture-secret" not in group.read_text(encoding="utf8") + json.dumps(plan)
     assert read_paper_input(group).records == parsed.records
 
 

@@ -6,6 +6,7 @@ from tests.sample_documents import article_bytes
 import unittest
 from unittest.mock import patch
 
+from rich.text import Text
 from typer.testing import CliRunner
 
 from instsci import job_store
@@ -248,7 +249,7 @@ class SessionBrokerTests(unittest.TestCase):
                 self.assertFalse(queued["carsi_portal_preauth"])
                 self.assertFalse(queued["retry_failed"])
                 self.assertEqual(queued["target_verified"], 1)
-                self.assertEqual(queued["attempt_cache"], str(attempt_cache))
+                self.assertEqual(queued["attempt_cache"], str(attempt_cache.resolve()))
                 self.assertTrue(queued["skip_attempted"])
 
                 job = json.loads(next(jobs_root.glob("*.json")).read_text(encoding="utf-8"))
@@ -257,7 +258,7 @@ class SessionBrokerTests(unittest.TestCase):
                 self.assertFalse(job["carsi_portal_preauth"])
                 self.assertFalse(job["retry_failed"])
                 self.assertEqual(job["target_verified"], 1)
-                self.assertEqual(job["attempt_cache"], str(attempt_cache))
+                self.assertEqual(job["attempt_cache"], str(attempt_cache.resolve()))
                 self.assertTrue(job["skip_attempted"])
                 self.assertIn("ignoring", result.output)
                 self.assertIn("--carsi-portal-preauth", result.output)
@@ -379,8 +380,9 @@ class SessionBrokerTests(unittest.TestCase):
         result = CliRunner().invoke(app, ["papers", "--help"])
 
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("--institution", result.output)
-        self.assertNotIn("Tsinghua", result.output)
+        output = Text.from_ansi(result.output).plain
+        self.assertIn("--institution", output)
+        self.assertNotIn("Tsinghua", output)
 
     def test_session_broker_state_command_reports_running_broker(self):
         runner = CliRunner()

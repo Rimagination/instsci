@@ -25,7 +25,7 @@
 
 ## 快速开始
 
-准备 Python 3.10 或更高版本，以及 `pipx` 或 `uv`。任选一行从 GitHub 安装。
+准备 Python 3.10 或更高版本、Git 和 `pipx` 或 `uv`。任选一行从 GitHub 安装。
 
 ```bash
 pipx install git+https://github.com/Rimagination/instsci.git
@@ -33,7 +33,14 @@ pipx install git+https://github.com/Rimagination/instsci.git
 uv tool install git+https://github.com/Rimagination/instsci.git
 ```
 
-先检索一个主题。这个例子只查询元数据，不下载全文。
+**首次使用**请先运行 `setup`。Windows 和 macOS 推荐安装 [EGO Lite](https://lite.ego.app/)，未安装时可以按提示打开官网，也可以直接使用 Chrome。准备好浏览器后，用 `browser-doctor` 查看 InstSci 将使用哪个浏览器。
+
+```bash
+instsci setup
+instsci browser-doctor
+```
+
+已有 DOI 可直接跳到[单篇与批量下载](#单篇与批量下载)。只有主题时，先检索候选论文。这个命令只查询元数据。
 
 ```bash
 instsci search "perovskite solar cells" --limit 10
@@ -43,29 +50,40 @@ instsci search "perovskite solar cells" --limit 10
 
 ## 单篇与批量下载
 
-用 `fetch` 查找单篇论文。需要用校园网或单位订阅时，把 DOI 每行一条写入 `dois.txt`，用 `papers` 打开出版社页面。在校园网内可以先不填学校。
+用 `fetch` 查找单篇论文。
 
 ```bash
 instsci fetch "10.1038/s41586-020-2649-2"
-instsci papers dois.txt --publisher auto --output ./runs/papers
 ```
 
-后台任务使用 `--detach`。在本机打开 `dashboard` 查看进度、定位需要登录的窗口或暂停任务。将 `JOB_ID` 换成任务编号。
+使用校园网或单位订阅时，把有权访问的 DOI 每行一条写入 `dois.txt`，例如下面这两行。即使只有一篇也可以用 `papers`。在校园网内可以先不填学校。
+
+```text
+10.1108/BPMJ-04-2024-0286
+10.1080/2159676X.2019.1628806
+```
+
+在保存清单的目录运行以下命令。第一条提交后台任务，第二条打开本机面板，可查看进度、定位等待登录的窗口或暂停任务。
 
 ```bash
-instsci papers references.csv --publisher auto --output ./runs/reading --detach
+instsci papers dois.txt --publisher auto --output ./runs/reading --detach
 instsci dashboard
+```
+
+按 `Ctrl+C` 关闭面板，后台任务继续运行。核验通过的正文在 `./runs/reading/complete/pdfs/`。也可在另一个终端查看任务，把 `JOB_ID` 换成实际编号。
+
+```bash
 instsci jobs status
 instsci jobs tail JOB_ID
 ```
 
 ### 浏览器后端
 
-Windows 和 macOS 默认优先使用 [EGO Lite](https://lite.ego.app/)。安装后运行 `instsci setup`，缺少 EGO Lite 时会提示官网下载地址。也可以运行 `instsci setup --open-ego-download` 打开下载页。没有安装或启动失败时，自动模式会改用 Chrome（Patchright）。Linux 默认使用 Chrome。
+自动模式在 Windows 和 macOS 优先使用 EGO Lite，缺少或启动失败时使用 Chrome（Patchright）。Linux 默认使用 Chrome。缺少 EGO Lite 时可运行 `instsci setup --open-ego-download` 打开下载页。
 
 用 `--browser-backend chrome` 临时指定浏览器，用 `instsci setup --browser-backend chrome` 保存偏好，用 `instsci setup --browser-backend auto` 恢复默认。已保存的选择仍然有效。登录和验证期间不会自动换浏览器。
 
-运行 `instsci browser-doctor` 检查安装状态。InstSci 复用专用浏览器目录和兼容的在线会话。需要连接已有窗口时才指定 `--ego-lite-cdp-url`。其他可选后端和安装方法见[浏览器指南](docs/browser-backends.md)。
+InstSci 复用专用浏览器目录和兼容的在线会话。需要连接已有窗口时才指定 `--ego-lite-cdp-url`。其他可选后端和安装方法见[浏览器指南](docs/browser-backends.md)。
 
 ### 校园网和单位内网
 
@@ -95,23 +113,23 @@ Windows 和 macOS 默认优先使用 [EGO Lite](https://lite.ego.app/)。安装�
 `papers --publisher auto` 会按 DOI 去重，在同一浏览器会话里依次处理各家出版社，最后按输入顺序汇总。例如 Emerald（`10.1108/`）和 Taylor & Francis（`10.1080/`）可以放在同一份清单。单独指定时使用 `--publisher emerald` 或 `--publisher tandfonline`。路由识别不代表拥有全文权限。
 
 - 支持 TXT、CSV、TSV、RIS、JSON、ScanSci `.queue` 和 EasyZot 题录。XLSX 和 BibTeX 需要可选依赖，源码安装用 `pip install -e ".[lists]"`。
-- CSV 或 TSV 可用 `doi,title,published,authors,journal,source_id`。同一个 DOI 对应多个来源条目时只下载一次，逐条回执保存在 `complete/handoff.tsv`。
+- CSV 或 TSV 可用 `doi,title,published,authors,journal,url,source_id`。同一个 DOI 对应多个来源条目时只下载一次，逐条回执保存在 `complete/handoff.tsv`。
 - `complete/pdfs/` 保存核验通过的正文，`complete/review/` 保留待复核文件。`complete/missing.queue` 可以交回 ScanSci PDF。`instsci export-easyzot ./runs/reading` 为带有 EasyZot 条目键的结果生成离线预览输入。选条目、查缺件、授权和入库均由 EasyZot 负责。
 
 想在下载前核对分组，可以先离线生成队列。
 
 ```bash
-instsci queue references.csv --output ./runs/reading-queue
+instsci queue dois.txt --output ./runs/reading-queue
 ```
 
 输出目录须为新目录。`queue.json` 记录输入数、重复数、未识别行及各组命令参数 `argv`，每组 CSV 可直接交给 `papers`。未识别行保留原字段和行号；未知出版社 DOI 存入 `unknown.csv`，需补充选择出版社。直接下载遇到未识别行会先停止，便于纠正输入。
 
 出版社分组来自 DOI 前缀预测。`papers --no-resolve` 可关闭 DOI 跳转预查。ScanSci 的 `channel` 和 `oa_url` 字段不会覆盖 InstSci 的访问路径。
 
-核对分组后，若输出中有 `acs.csv` 且有访问权限，可再运行下面的命令。
+例如，清单中有 Emerald 论文且出版社要求机构登录时，可以单独处理这一组。
 
 ```bash
-instsci papers ./runs/reading-queue/acs.csv --publisher acs --institution "你的学校或机构"
+instsci papers ./runs/reading-queue/emerald.csv --publisher emerald --institution "你的学校或机构"
 ```
 
 详见[批量下载、人工接手和工具衔接](docs/reading-lists.md)与[ScanSci PDF 借鉴记录](docs/scansci-adoption.md)。

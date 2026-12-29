@@ -37,6 +37,9 @@ app = typer.Typer(
 jobs_app = typer.Typer(help="Manage long-running InstSci browser jobs.", no_args_is_help=True)
 app.add_typer(jobs_app, name="jobs")
 console = Console()
+_PAPER_INPUT_HELP = (
+    "DOI list, CSV, TSV, RIS, JSON or ScanSci .queue. XLSX and BibTeX require the optional lists extra."
+)
 
 
 def _setup_logging(verbose: bool = False):
@@ -684,7 +687,7 @@ def export_easyzot(
 
 @app.command("queue")
 def queue(
-    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
+    file: Path = typer.Argument(help=_PAPER_INPUT_HELP),
     output: str = typer.Option("", "--output", "-o", help="New directory for publisher CSVs and queue.json."),
 ):
     """Plan publisher groups offline and retain unresolved rows for correction."""
@@ -703,7 +706,7 @@ def queue(
 
 @app.command()
 def batch(
-    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
+    file: Path = typer.Argument(help=_PAPER_INPUT_HELP),
     output: str = typer.Option("", "--output", "-o", help="Output directory."),
     format: str = typer.Option("json", "--format", "-f", help="Output format: json, markdown, text."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging."),
@@ -826,7 +829,7 @@ def est_batch(
 
 @app.command("publisher-batch")
 def publisher_batch(
-    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
+    file: Path = typer.Argument(help=_PAPER_INPUT_HELP),
     publisher: str = typer.Option("acs", "--publisher", "-p", help="Publisher profile key, e.g. acs, elsevier, wiley, or ieee."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
     browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent browser profile directory."),
@@ -1010,7 +1013,7 @@ def publisher_batch(
 
 @app.command("papers")
 def papers(
-    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
+    file: Path = typer.Argument(help=_PAPER_INPUT_HELP),
     publisher: str = typer.Option("auto", "--publisher", "-p", help="Publisher profile, or 'auto' to infer from DOI prefixes."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
     resolve: bool = typer.Option(True, "--resolve/--no-resolve", help="Check DOI redirects for unknown or conflicting publisher hints."),

@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-Use Python 3.10 or newer with `pipx` or `uv`. Choose one command to install from GitHub.
+Use Python 3.10 or newer, Git and either `pipx` or `uv`. Choose one command to install from GitHub.
 
 ```bash
 pipx install git+https://github.com/Rimagination/instsci.git
@@ -31,7 +31,14 @@ pipx install git+https://github.com/Rimagination/instsci.git
 uv tool install git+https://github.com/Rimagination/instsci.git
 ```
 
-Start with a metadata search. This example does not download papers.
+**Run `setup` after installation.** On Windows and macOS it checks for [EGO Lite](https://lite.ego.app/). If it is missing, you can open the official download page or use Chrome. Check which browser InstSci will use with `browser-doctor`.
+
+```bash
+instsci setup
+instsci browser-doctor
+```
+
+If you already have DOIs, [start with your list](#retrieve-one-paper-or-a-batch). Otherwise, search for a topic. This command only retrieves metadata.
 
 ```bash
 instsci search "perovskite solar cells" --limit 10
@@ -41,29 +48,40 @@ instsci search "perovskite solar cells" --limit 10
 
 ## Retrieve One Paper or a Batch
 
-Use `fetch` for one paper. To use a campus subscription, put one DOI per line in `dois.txt` and run `papers`. Try it without an institution name first.
+Use `fetch` for one paper.
 
 ```bash
 instsci fetch "10.1038/s41586-020-2649-2"
-instsci papers dois.txt --publisher auto --output ./runs/papers
 ```
 
-For a background job, add `--detach`. The local dashboard lets you track progress, switch to a tab that needs attention and pause a job. Replace `JOB_ID` with the returned ID.
+To use your institution's subscription, save one DOI per line in `dois.txt`. Replace the examples below with papers you have access to. A single DOI works too. On a campus network, try it without an institution name first.
+
+```text
+10.1108/BPMJ-04-2024-0286
+10.1080/2159676X.2019.1628806
+```
+
+From the folder containing the list, submit a background job and open the local dashboard to track progress, switch to a tab that needs attention or pause the job.
 
 ```bash
-instsci papers references.csv --publisher auto --output ./runs/reading --detach
+instsci papers dois.txt --publisher auto --output ./runs/reading --detach
 instsci dashboard
+```
+
+Press `Ctrl+C` to close the dashboard. Background jobs keep running. Find verified PDFs in `./runs/reading/complete/pdfs/`. To check progress in another terminal, replace `JOB_ID` with the returned ID.
+
+```bash
 instsci jobs status
 instsci jobs tail JOB_ID
 ```
 
 ### Browser Backends
 
-InstSci defaults to [EGO Lite](https://lite.ego.app/) on Windows and macOS. Run `instsci setup` after installation for download guidance or `instsci setup --open-ego-download` to open the official site. Auto mode uses Chrome through Patchright on Linux or when EGO Lite is missing or cannot start.
+InstSci defaults to EGO Lite on Windows and macOS. Auto mode uses Chrome through Patchright on Linux or when EGO Lite is missing or cannot start. If EGO Lite is missing, run `instsci setup --open-ego-download` to open the official site.
 
 Use `--browser-backend chrome` for one command, `instsci setup --browser-backend chrome` to save a preference, or `instsci setup --browser-backend auto` to restore the default. Existing preferences are respected. InstSci keeps the same browser during sign-in and verification.
 
-Run `instsci browser-doctor` to check your installation. InstSci reuses a dedicated profile and compatible live sessions. Only supply `--ego-lite-cdp-url` to attach to an existing window. See [Browser backends](docs/browser-backends.md).
+InstSci reuses a dedicated profile and compatible live sessions. Only supply `--ego-lite-cdp-url` to attach to an existing window. See [Browser backends](docs/browser-backends.md).
 
 ## Add or update a school
 
@@ -95,15 +113,15 @@ Find verified articles in `complete/pdfs/`, uncertain files in `complete/review/
 To check the groups offline, use the following command.
 
 ```bash
-instsci queue references.csv --output ./runs/reading-queue
+instsci queue dois.txt --output ./runs/reading-queue
 ```
 
 Use a new directory. Each group gets a CSV file. `queue.json` records counts, unresolved rows and command arguments. Unknown publishers go to `unknown.csv`. Use `papers --no-resolve` to disable DOI redirect checks. ScanSci `channel` and `oa_url` columns do not change the access route.
 
-After reviewing the queue, run the following only if it produced `acs.csv` and you have access to these papers.
+For example, if the list includes Emerald articles and the publisher requires an institutional sign-in, run just that group.
 
 ```bash
-instsci papers ./runs/reading-queue/acs.csv --publisher acs --institution "Your Institution"
+instsci papers ./runs/reading-queue/emerald.csv --publisher emerald --institution "Your Institution"
 ```
 
 See the [reading list guide](docs/reading-lists.md) and [ScanSci PDF comparison](docs/scansci-adoption.md).
