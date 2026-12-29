@@ -311,7 +311,7 @@ class MCPFetchResultTests(unittest.TestCase):
         )
 
         self.assertEqual(payload["default_mode"], "auto")
-        self.assertEqual(payload["final_pdf_verdict_requires"], "visible_cloakbrowser")
+        self.assertEqual(payload["final_pdf_verdict_requires"], "visible_browser")
         self.assertEqual(payload["subscription_institution"]["hardcoded_default"], "")
 
     def test_mcp_exposes_selected_publisher_access_catalog(self):
@@ -334,7 +334,7 @@ class MCPFetchResultTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(payload["verdict_source"], "InstSci built-in CloakBrowser workflow")
+        self.assertEqual(payload["verdict_source"], "InstSci built-in visible browser workflow")
         self.assertIn("not HTTP preflight", payload["scope"])
         self.assertEqual(payload["publisher"]["profile_key"], "wiley")
         self.assertIn("browser_verified", payload["publisher"])
@@ -356,11 +356,13 @@ class MCPFetchResultTests(unittest.TestCase):
                     )
                 )
 
-        self.assertEqual(payload["status"], "institution_required")
-        self.assertEqual(payload["workflow"], "visible_cloakbrowser")
-        self.assertTrue(payload["requires_visible_cloakbrowser"])
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(payload["workflow"], "visible_browser")
+        self.assertTrue(payload["requires_visible_browser"])
         self.assertEqual(payload["publisher"], "auto")
-        self.assertNotIn("command", payload)
+        self.assertNotIn("--institution", payload["argv"])
+        self.assertNotIn("Institution Name", payload["command"])
+        self.assertEqual(payload["publisher_network"], "auto")
         self.assertIn("instsci papers dois.txt --publisher auto", payload["command_template"])
         self.assertIn("Institution Name", payload["command_template"])
         self.assertNotIn("Tsinghua", payload["command_template"])
@@ -391,7 +393,7 @@ class MCPFetchResultTests(unittest.TestCase):
         self.assertIn("instsci publisher-batch D:/runs/dois.txt", payload["command"])
         self.assertIn("--publisher elsevier", payload["command"])
         self.assertIn("'Example University'", payload["command"])
-        self.assertEqual(payload["final_pdf_verdict_requires"], "visible_cloakbrowser")
+        self.assertEqual(payload["final_pdf_verdict_requires"], "visible_browser")
 
     def test_fetch_paper_json_returns_structured_result(self):
         from instsci import mcp_server

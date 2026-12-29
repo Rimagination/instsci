@@ -1,12 +1,13 @@
 {
   "version": 1,
-  "last_review": "2026-06-07",
+  "last_review": "2026-11-05",
   "purpose": "Reusable policy for choosing institutional identity routes before browser-backed publisher PDF downloads.",
   "default_mode": "auto",
   "default_identity": "publisher_broker",
   "preferred_off_campus_access": "shibboleth_or_openathens",
   "subscription_institution": {
-    "required_for_closed_access": true,
+    "required_for_closed_access": false,
+    "required_for_sso": true,
     "hardcoded_default": "",
     "resolution_order": [
       "--institution",
@@ -17,9 +18,9 @@
       "interactive_prompt"
     ],
     "prompt_label": "Subscription institution",
-    "notes": "Ask for the user's own subscription institution only when no institution is configured. Save the most recent explicit institution choice in local config.carsi_idp_name, with optional English and Chinese/local aliases for page matching. Do not default to Tsinghua University or any other school."
+    "notes": "A subscription may be recognized on the institutional network without signing in. Ask for the user's institution at the SSO step. Never infer an institution from an address or set a default."
   },
-  "final_pdf_verdict_requires": "visible_cloakbrowser",
+  "final_pdf_verdict_requires": "visible_browser",
   "identity_order": [
     "publisher_broker",
     "federated_sso",
@@ -40,15 +41,16 @@
     "http_preflight"
   ],
   "routing_rules": [
-    "Ask the user for their own subscription institution when no institution is configured; after an explicit choice, save it in local config and reuse it on later runs.",
+    "Reuse a compatible verified session or open the publisher article on a direct managed browser connection first. Keep article and PDF on the same route. Require a matching PDF before reporting success.",
+    "When the article requires institutional sign-in, ask for the user's own institution if none is configured. After an explicit choice, save it in local config and reuse it on later runs.",
     "For off-campus access to publishers that support Shibboleth or OpenAthens, prefer federated institutional authentication over WebVPN.",
     "When a publisher/institution-specific WAYFless link is configured, use it to skip group/institution selection and enter the institution IdP directly.",
     "If the WAYFless link fails, fall back to the publisher's standard Shibboleth/OpenAthens institution-selection flow.",
     "Do not make WebVPN a global default because not every institution provides a WebVPN gateway.",
     "Use WebVPN only when the configured institution has a WebVPN-style gateway and the publisher route has been browser-verified through that gateway.",
     "Do not treat exported cookies as full browser session persistence. Cookie stores are useful for HTTP preflight and some request reuse only.",
-    "For closed-access publisher PDFs, keep the visible CloakBrowser context alive when SSO, CAPTCHA, 2FA, Cloudflare, or publisher-generated PDF tokens are involved.",
-    "A final claim that a publisher can or cannot provide a PDF must come from a visible CloakBrowser workflow, not requests, curl, or cookie replay alone.",
+    "For closed-access publisher PDFs, keep the visible browser context alive when SSO, CAPTCHA, 2FA, Cloudflare, or publisher-generated PDF tokens are involved.",
+    "A final claim that a publisher can or cannot provide a PDF must come from a visible browser workflow, not requests, curl, or cookie replay alone.",
     "When WebVPN fails to provide a PDF, fall back to the publisher-specific broker and article-page institutional login flow before marking the publisher failed."
   ],
   "identities": {
@@ -61,7 +63,7 @@
         "carsi_cookie_dir/<publisher>.json",
         "attempt_cache"
       ],
-      "persistence_notes": "The same visible CloakBrowser context preserves browser storage, challenge state, page-generated PDF tokens, and session cookies. The persistent profile is the disk-backed fallback when the broker is restarted.",
+      "persistence_notes": "The same visible browser context preserves browser storage, challenge state, page-generated PDF tokens, and session cookies. The persistent profile is the disk-backed fallback when the broker is restarted.",
       "final_verdict_scope": "browser verified"
     },
     "webvpn": {
@@ -70,7 +72,7 @@
       "enable_when": [
         "configured_school_type_is_webvpn",
         "webvpn_base_url_is_set",
-        "user_can_complete_institution_login_in_visible_cloakbrowser"
+        "user_can_complete_institution_login_in_visible_browser"
       ],
       "recommended_persistence": [
         "same_live_cloakbrowser_context",

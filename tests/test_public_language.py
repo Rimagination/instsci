@@ -1,10 +1,14 @@
-import tomllib
 import unittest
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from typer.testing import CliRunner
 
@@ -89,7 +93,7 @@ class PublicLanguageTests(unittest.TestCase):
     def test_agents_requires_builtin_browser_for_publisher_pdf_verdicts(self):
         text = Path("AGENTS.md").read_text(encoding="utf-8")
 
-        self.assertIn("MUST use InstSci's built-in CloakBrowser", text)
+        self.assertIn("MUST use InstSci's built-in visible browser", text)
         self.assertIn("publisher-doctor", text)
         self.assertIn("HTTP preflight", text)
 
@@ -213,7 +217,7 @@ class PublicLanguageTests(unittest.TestCase):
         text = Path("README.md").read_text(encoding="utf-8")
 
         self.assertIn("Login persistence is local", text)
-        self.assertIn("persistent CloakBrowser profile", text)
+        self.assertIn("persistent browser profile", text)
         self.assertIn("long-lived publisher broker", text)
         self.assertIn("does not store your institution password", text)
         self.assertIn("not treated as a complete login state", text)

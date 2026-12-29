@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from .artifacts import spreadsheet_value
+from .bibliography import input_rows
 from .publisher_batch import PaperRecord
 
 
@@ -17,6 +19,9 @@ _COLUMNS = {
     "title": "title", "标题": "title", "题名": "title",
     "published": "published", "year": "published", "年份": "published",
     "url": "url", "article_url": "url",
+    "authors": "authors", "author": "authors", "作者": "authors",
+    "journal": "journal", "期刊": "journal", "刊名": "journal",
+    "source_id": "source_id", "source_ids": "source_ids", "item_key": "source_id", "id": "source_id",
 }
 
 
@@ -47,59 +52,55 @@ def extract_doi(value: str) -> str:
 
 
 def read_paper_input(path: Path) -> PaperInput:
-    """Read UTF-8 TXT/CSV/TSV, preserving unresolved rows and first-seen order.
-
-    Tables accept doi/identifier, title, published/year and url columns. Headerless
-    tables use their first column as the DOI; routing hints are not executed.
-    """
-    path = Path(path)
-    if path.suffix.lower() not in {".txt", ".csv", ".tsv", ".tab", ""}:
-        raise ValueError("Use a UTF-8 TXT, CSV or TSV file; export other formats to CSV first.")
+    """Read a local bibliography, preserving unresolved rows and first-seen order."""
     result = PaperInput()
     seen = {}
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        if path.suffix.lower() in {".csv", ".tsv", ".tab"}:
-            delimiter = "," if path.suffix.lower() == ".csv" else "\t"
-            reader = csv.reader(stream, delimiter=delimiter, strict=True)
-            rows = ((reader.line_num, cells) for cells in reader)
+    rows = input_rows(Path(path))
+    columns = None
+    first = True
+    for number, cells in rows:
+        if not cells or not any(cell.strip() for cell in cells):
+            continue
+        if columns is None and len(cells) == 1 and cells[0].lstrip().startswith("#"):
+            continue
+        if first:
+            first = False
+            names = [_COLUMNS.get(cell.strip().casefold(), "") for cell in cells]
+            if "doi" in names:
+                if len(set(n for n in names if n)) != len([n for n in names if n]):
+                    raise ValueError("Duplicate input columns; use one column per field.")
+                columns = names
+                continue
+        result.total += 1
+        if columns and len(cells) != len(columns):
+            result.unresolved.append({"line": number, "cells": cells, "reason": "column_count_mismatch"})
+            continue
+        row = dict(zip(columns, cells)) if columns else {"doi": cells[0]}
+        doi = extract_doi(row.get("doi", ""))
+        if not doi:
+            result.unresolved.append({"line": number, "cells": cells, "reason": "expected_one_doi"})
+            continue
+        record = PaperRecord(doi=doi, **{
+            key: row.get(key, "").strip() for key in ("title", "published", "url", "authors", "journal")
+        })
+        source_id = row.get("source_id", "").strip()
+        if source_id:
+            record.source_ids.append(source_id)
+        if row.get("source_ids"):
+            ids = json.loads(row["source_ids"])
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                raise ValueError(f"Invalid source_ids on row {number}")
+            record.source_ids = list(dict.fromkeys(record.source_ids + [i.strip() for i in ids if i.strip()]))
+        key = doi.casefold()
+        if key in seen:
+            result.duplicates += 1
+            seen[key].source_ids = list(dict.fromkeys(seen[key].source_ids + record.source_ids))
+            for attr in ("title", "published", "url", "authors", "journal"):
+                if not getattr(seen[key], attr):
+                    setattr(seen[key], attr, getattr(record, attr))
         else:
-            rows = ((number, [line.strip()]) for number, line in enumerate(stream, 1))
-        columns = None
-        first = True
-        for number, cells in rows:
-            if not cells or not any(cell.strip() for cell in cells):
-                continue
-            if columns is None and len(cells) == 1 and cells[0].lstrip().startswith("#"):
-                continue
-            if first:
-                first = False
-                names = [_COLUMNS.get(cell.strip().casefold(), "") for cell in cells]
-                if "doi" in names:
-                    if len(set(n for n in names if n)) != len([n for n in names if n]):
-                        raise ValueError("Duplicate input columns; use one column per field.")
-                    columns = names
-                    continue
-            result.total += 1
-            if columns and len(cells) != len(columns):
-                result.unresolved.append({"line": number, "cells": cells, "reason": "column_count_mismatch"})
-                continue
-            row = dict(zip(columns, cells)) if columns else {"doi": cells[0]}
-            doi = extract_doi(row.get("doi", ""))
-            if not doi:
-                result.unresolved.append({"line": number, "cells": cells, "reason": "expected_one_doi"})
-                continue
-            record = PaperRecord(doi=doi, **{
-                key: row.get(key, "").strip() for key in ("title", "published", "url")
-            })
-            key = doi.casefold()
-            if key in seen:
-                result.duplicates += 1
-                for attr in ("title", "published", "url"):
-                    if not getattr(seen[key], attr):
-                        setattr(seen[key], attr, getattr(record, attr))
-            else:
-                seen[key] = record
-                result.records.append(record)
+            seen[key] = record
+            result.records.append(record)
     return result
 
 
@@ -109,14 +110,9 @@ def write_publisher_queue(parsed: PaperInput, output: Path) -> dict:
     Prefix inference is an offline routing hint, with no access verdict. Use a
     new directory so an earlier queue or the user's input cannot be overwritten.
     """
-    from .publisher_profiles import infer_publisher_profile, publisher_profile_key
+    from .routing import partition, plan_routes
 
-    groups = {}
-    for record in parsed.records:
-        profile = infer_publisher_profile(record.doi)
-        key = publisher_profile_key(profile.name) if profile else "unknown"
-        groups.setdefault(key, []).append(record)
-
+    groups = partition(parsed.records, plan_routes(parsed.records))
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {
@@ -135,9 +131,10 @@ def write_publisher_queue(parsed: PaperInput, output: Path) -> dict:
     for key, records in groups.items():
         path = output / f"{key}.csv"
         with path.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=["doi", "title", "published", "url"])
+            writer = csv.DictWriter(stream, fieldnames=["doi", "title", "published", "url", "authors", "journal", "source_ids"])
             writer.writeheader()
-            writer.writerows(asdict(record) for record in records)
+            for record in records:
+                writer.writerow({k: spreadsheet_value(v) for k, v in asdict(record).items()})
         group = {"publisher": key, "count": len(records), "input_file": str(path)}
         if key == "unknown":
             group["next_action"] = "Resolve the publisher and select --publisher explicitly."
@@ -146,7 +143,7 @@ def write_publisher_queue(parsed: PaperInput, output: Path) -> dict:
                 "instsci", "papers", str(path), "--publisher", key,
                 "--output", str(output / "downloads" / key),
             ]
-            group["next_action"] = "Run argv with your configured institution or add --institution."
+            group["next_action"] = "Run argv to check existing or campus access. Add --institution if sign-in is required."
         manifest["groups"].append(group)
     (output / "queue.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

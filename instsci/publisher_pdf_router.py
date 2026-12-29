@@ -212,6 +212,14 @@ def belongs_to_current_article(profile: PublisherProfile, url: str, *, doi: str,
                     return path.startswith(f"/{journal[1]}/article-pdf/")
             return True
         return path.endswith(f"/doi/{doi.lower()}/full/pdf")
+    if profile.name.lower() == "wiley" and doi:
+        parsed = urlparse(urljoin(source_url, url))
+        host = parsed.hostname or ""
+        path = unquote(parsed.path).lower().rstrip("/")
+        return (
+            (host == "wiley.com" or host.endswith(".wiley.com"))
+            and path in {f"/doi/{kind}/{doi.lower()}" for kind in ("full", "pdf", "epdf", "pdfdirect")}
+        )
     if profile.name.lower() == "aps":
         lower = url.lower()
         host = (urlparse(url).hostname or "").lower()

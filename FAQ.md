@@ -77,3 +77,17 @@ instsci config-cmd --access-url https://your-school-access.example.edu.cn
 ```bash
 claude mcp add instsci -- instsci-mcp
 ```
+
+## 9. 浏览器后端怎么选？ego-lite 怎么接？
+
+Windows 和 macOS 优先用 [EGO Lite](https://lite.ego.app/)，在自动模式下找不到或启动失败才尝试 Chrome。Linux 默认用 Chrome。运行 `instsci setup` 查看引导，`instsci doctor` 检查首选浏览器、会话与网络。已有明确选择的用户可以继续使用对应浏览器。
+
+通常无需手动开启调试端口。只有需要连接用户已有的 EGO Lite 窗口时，才通过 `--ego-lite-cdp-url` 提供地址。详见[浏览器后端](docs/browser-backends.md)。
+
+## 10. 已经接入校园网，还需要先模拟登录吗？
+
+先运行 `instsci papers references.csv` 让出版社识别校园或单位网络。在新启动的专用浏览器中默认尝试直连。只有遇到登录要求才指定机构。若网络依赖系统代理，选择 `--network system`。真人验证由用户在可见窗口中完成。
+
+## 11. 如何定位验证页，或者把下载结果交给 EasyZot？
+
+`instsci dashboard` 可以定位当前等待的标签页。下载完成后，`instsci export-easyzot RUN` 将带有 EasyZot 条目键的已核验文件整理成附件预览输入。InstSci 不读写 Zotero 文献库。详见[批量下载与交接](docs/reading-lists.md)。

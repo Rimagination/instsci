@@ -22,6 +22,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from .browser_backend import BACKENDS, profile_for_backend, resolve_backend
 from .config import Config
 from .fetcher import PaperFetcher
 from .publisher_profiles import publisher_profile_key
@@ -45,6 +46,38 @@ def _setup_logging(verbose: bool = False):
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+
+
+def _browser_profile_label(cfg: Config) -> str:
+    return profile_for_backend(cfg, resolve_backend(cfg)) or "External EGO Lite session"
+
+
+def _apply_browser_flags(
+    cfg: Config,
+    *,
+    browser_backend: str = "",
+    network: str = "",
+    browser_headless: bool = False,
+    ego_lite_cdp_url: str = "",
+    ego_lite_executable: str = "",
+) -> None:
+    """Apply per-command browser overrides without persisting them."""
+    if network:
+        if network not in ("auto", "direct", "system"):
+            raise typer.BadParameter("--network must be auto, direct or system")
+        cfg.publisher_network = network
+    if browser_backend:
+        if browser_backend not in (*BACKENDS, "auto", "chrome"):
+            raise typer.BadParameter("Unknown browser backend.")
+        cfg.browser_backend = browser_backend
+    elif ego_lite_cdp_url or ego_lite_executable:
+        cfg.browser_backend = "ego-lite"
+    if browser_headless:
+        cfg.browser_headless = True
+    if ego_lite_cdp_url:
+        cfg.ego_lite_cdp_url = ego_lite_cdp_url
+    if ego_lite_executable:
+        cfg.ego_lite_executable = ego_lite_executable
 
 
 def _ensure_email(config: Config):
@@ -186,30 +219,21 @@ def _load_paper_input(file: Path):
         raise typer.Exit(1) from exc
 
 
-def _record_payload(records) -> list[dict[str, str]]:
-    return [
-        {"doi": record.doi, "title": record.title, "published": record.published, "url": record.url}
-        for record in records
-    ]
+def _record_payload(records) -> list[dict]:
+    return [record.payload() for record in records]
 
 
-def _resolve_papers_profile(records, publisher: str):
-    from .publisher_profiles import get_publisher_profile, infer_publisher_profile, list_publisher_profiles
+def _broker_key_for_profile(profile) -> str:
+    return publisher_profile_key(profile.name)
 
-    if publisher.strip().lower() == "auto":
-        profiles = {infer_publisher_profile(record.doi) for record in records}
-        if len(profiles) != 1 or None in profiles:
-            console.print("[red]Could not infer one publisher for all DOIs.[/red]")
-            console.print("Run instsci queue on this file to split it into publisher groups.")
-            console.print(f"[yellow]Use --publisher with one of: {', '.join(list_publisher_profiles())}.[/yellow]")
-            raise typer.Exit(1)
-        return profiles.pop()
 
-    try:
-        return get_publisher_profile(publisher)
-    except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1) from exc
+def _tracking(cfg: Config, command: str, parent_job_id: str = "") -> dict:
+    return {
+        "browser_profile": str(Path(cfg.chrome_profile_dir).resolve()),
+        "publisher_network": cfg.publisher_network,
+        "parent_job_id": parent_job_id,
+        "command": command,
+    }
 
 
 def _normalize_carsi_portal_preauth(
@@ -229,6 +253,15 @@ def _normalize_carsi_portal_preauth(
     return True
 
 
+def _select_session_broker(publisher: str, cfg: Config, institution: str) -> str:
+    from . import session_broker
+
+    try:
+        return session_broker.select_broker(publisher, cfg, institution)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _ensure_session_broker(
     *,
     broker_publisher: str,
@@ -240,17 +273,29 @@ def _ensure_session_broker(
 
     if not session_broker.broker_is_running(broker_publisher):
         console.print(f"[dim]Starting publisher session broker: {broker_publisher}[/dim]")
-        session_broker.start_broker_process(
+        process = session_broker.start_broker_process(
             publisher=broker_publisher,
             browser_profile=cfg.chrome_profile_dir,
             institution=institution,
             ttl_seconds=broker_ttl,
             cwd=Path.cwd(),
+            browser_backend=cfg.browser_backend,
+            publisher_network=cfg.publisher_network,
+            browser_headless=bool(cfg.browser_headless),
+            ego_lite_cdp_url=cfg.ego_lite_cdp_url,
+            ego_lite_executable=cfg.ego_lite_executable,
         )
-        deadline = time.time() + 30
+        deadline = time.time() + max(45, cfg.ego_lite_launch_timeout + 30)
         while time.time() < deadline and not session_broker.broker_is_running(broker_publisher):
+            if process is not None and isinstance(process.poll(), int):
+                break
             time.sleep(1)
-    return session_broker.broker_is_running(broker_publisher)
+    if not session_broker.broker_is_running(broker_publisher):
+        return False
+    active = session_broker.load_broker_state(broker_publisher) or {}
+    actual = active.get("backend") or "patchright"
+    console.print(f"[bold]Browser:[/bold] {actual}")
+    return True
 
 
 def _enqueue_papers_job(
@@ -272,15 +317,21 @@ def _enqueue_papers_job(
     supplementary_fast: bool,
     command: str,
     parent_job_id: str = "",
+    routes: dict | None = None,
+    all_records: list[dict] | None = None,
+    resume_from: str = "",
     retry_failed: bool = True,
     target_verified: int = 0,
     attempt_cache: str = "",
     skip_attempted: bool = False,
 ) -> dict:
-    from . import job_store, session_broker
+    from . import session_broker
 
     broker_job = session_broker.enqueue_broker_job(
         publisher=broker_publisher,
+        target_publisher="auto" if routes else _broker_key_for_profile(profile),
+        routes=routes, all_records=all_records, resume_from=resume_from,
+        tracking=_tracking(cfg, command, parent_job_id),
         records=_record_payload(records),
         output_dir=str(run_dir),
         institution=institution,
@@ -298,30 +349,7 @@ def _enqueue_papers_job(
         attempt_cache=attempt_cache,
         skip_attempted=skip_attempted,
     )
-    return job_store.create_job(
-        publisher=profile.name,
-        broker_publisher=broker_publisher,
-        records=_record_payload(records),
-        output_dir=str(run_dir),
-        institution=institution,
-        institution_aliases=list(institution_aliases),
-        browser_profile=cfg.chrome_profile_dir,
-        broker_job=broker_job,
-        command=command,
-        login_timeout=login_timeout,
-        pdf_timeout=pdf_timeout,
-        post_login_hold=post_login_hold,
-        post_run_hold=post_run_hold,
-        carsi_portal_preauth=carsi_portal_preauth,
-        include_supplementary=include_supplementary,
-        supplementary_only=supplementary_only,
-        supplementary_fast=supplementary_fast,
-        retry_failed=retry_failed,
-        target_verified=target_verified,
-        attempt_cache=attempt_cache,
-        skip_attempted=skip_attempted,
-        parent_job_id=parent_job_id,
-    )
+    return broker_job["job"]
 
 
 def _print_job_submitted(job: dict) -> None:
@@ -332,6 +360,16 @@ def _print_job_submitted(job: dict) -> None:
 
 
 def _print_publisher_download_summary(summary: dict, *, supplementary_only: bool = False) -> None:
+    if summary.get("recovered"):
+        console.print(f"[green]Reused {summary['recovered']} intact local records.[/green]")
+    if summary.get("unknown_publisher"):
+        console.print("[yellow]Some publishers could not be resolved. See the manifest and specify --publisher for those rows.[/yellow]")
+    if summary.get("publisher_network"):
+        console.print(f"[bold]Browser route:[/bold] {summary['publisher_network']}")
+    if summary.get("institution_required"):
+        console.print("[yellow]Publisher requires sign-in. Rerun with --institution \"Your Institution\" for SSO.[/yellow]")
+    if summary.get("challenge_reload_loop"):
+        console.print("[yellow]Verification reloaded repeatedly. Batch paused. No further clicks needed.[/yellow]")
     if summary.get("error"):
         console.print(f"[red]Broker error:[/red] {summary['error']}")
     if supplementary_only or bool(summary.get("supplementary_only")):
@@ -348,6 +386,8 @@ def _print_publisher_download_summary(summary: dict, *, supplementary_only: bool
         console.print(f"[dim]PDF dir: {summary['pdf_dir']}[/dim]")
     if summary.get("manifest"):
         console.print(f"[dim]Manifest: {summary['manifest']}[/dim]")
+    if summary.get("handoff"):
+        console.print(f"Per-item receipts: {summary['handoff']}", markup=False)
     if summary.get("failure_categories"):
         console.print(f"Failure categories: {summary['failure_categories']}")
         if summary["failure_categories"].get("human_action"):
@@ -379,12 +419,38 @@ def _path_status(path_value: str) -> tuple[str, str]:
     return ("ok" if path.exists() else "missing", str(path))
 
 
+def _browser_setup(cfg: Config, *, check: bool, open_download: bool) -> None:
+    """Recommend the optional desktop app without installing software via pip."""
+    from . import browser_backend as browsers
+
+    supported = browsers.platform.system() in ("Windows", "Darwin")
+    selected = browsers.resolve_backend(cfg)
+    label = {"patchright": "Chrome (Patchright)", "ego-lite": "EGO Lite"}.get(selected, selected)
+    console.print(f"[bold]Browser:[/bold] {label}")
+    if not supported:
+        console.print("EGO Lite is available for Windows and macOS. Use Chrome on this platform.")
+        return
+    if browsers.is_available("ego-lite", cfg):
+        console.print("[green]EGO Lite is available.[/green]")
+        return
+    console.print("EGO Lite is recommended for publisher downloads. Chrome is the fallback in auto mode.")
+    console.print(f"Official download: {browsers.EGO_DOWNLOAD_URL}")
+    if check:
+        return
+    if not open_download and sys.stdin.isatty() and cfg.browser_backend in ("auto", "ego-lite"):
+        open_download = typer.confirm("Open the EGO Lite download page?", default=False)
+    if open_download:
+        import webbrowser
+        webbrowser.open(browsers.EGO_DOWNLOAD_URL)
+    console.print("After installation, run: instsci browser-doctor")
+
+
 def _show_setup_check(cfg: Config) -> bool:
     checks: list[tuple[str, str, str]] = []
     subscription_institution = _configured_subscription_institution(cfg)
     checks.append((
         "Subscription institution",
-        "ok" if subscription_institution else "missing",
+        "ok" if subscription_institution else "optional",
         subscription_institution or "set with --institution-en/--institution-cn or --federated-school",
     ))
     checks.append(("Campus school", "ok" if cfg.school else "optional", cfg.school or "optional; set with --school for campus gateways"))
@@ -398,7 +464,7 @@ def _show_setup_check(cfg: Config) -> bool:
     aliases = ", ".join(_configured_institution_aliases(cfg))
     checks.append((
         "Institution names",
-        "ok" if aliases else "missing",
+        "ok" if aliases else "optional",
         aliases or "set with --institution-en and/or --institution-cn",
     ))
     for label, path_value in [
@@ -426,6 +492,8 @@ def _show_setup_check(cfg: Config) -> bool:
 
 @app.command()
 def setup(
+    browser_backend: str = typer.Option("", "--browser-backend", help="Save auto (EGO Lite first), chrome, ego-lite, cloakbrowser or camoufox."),
+    open_ego_download: bool = typer.Option(False, "--open-ego-download", help="Open the official EGO Lite download page if needed."),
     school: str = typer.Option("", "--school", help="Set institution by school name or partial match."),
     institution_cn: str = typer.Option("", "--institution-cn", "--school-cn", help="Set the institution's Chinese/local name for publisher login matching."),
     institution_en: str = typer.Option("", "--institution-en", "--school-en", help="Set the institution's English name for publisher login matching."),
@@ -440,8 +508,13 @@ def setup(
     changed = False
     school_entry = None
 
-    has_setter = any([school, institution_cn, institution_en, email, output_dir, federated_school]) or not federated
-    if check and not has_setter:
+    if browser_backend:
+        if browser_backend not in (*BACKENDS, "auto", "chrome"):
+            raise typer.BadParameter("Unknown browser backend.")
+        cfg.browser_backend = browser_backend
+        changed = True
+    _browser_setup(cfg, check=check, open_download=open_ego_download)
+    if check:
         if not _show_setup_check(cfg):
             raise typer.Exit(2)
         return
@@ -470,7 +543,7 @@ def setup(
         cfg.output_dir = output_dir
         changed = True
 
-    if federated and (school or federated_school or institution_en or institution_cn or cfg.carsi_idp_name or cfg.school):
+    if federated and (school or federated_school or institution_en or institution_cn):
         cfg.carsi_enabled = True
         if federated_school:
             cfg.carsi_idp_name = federated_school
@@ -495,7 +568,7 @@ def setup(
     if ready:
         console.print("[green]Environment ready.[/green]")
     else:
-        console.print("[yellow]Environment prepared, but institution access is incomplete.[/yellow]")
+        console.print("Ready to try campus network access. Configure an institution if sign-in is required.")
     if school_entry is not None:
         type_label = _school_type_label(school_entry.school_type)
         console.print(f"  School:       {school_entry.name} ({type_label})")
@@ -508,7 +581,7 @@ def setup(
     if cfg.institution_name_zh:
         console.print(f"  Institution CN: {cfg.institution_name_zh}")
     console.print(f"  Output dir:   {cfg.output_dir}")
-    console.print(f"  Browser dir:  {cfg.chrome_profile_dir}")
+    console.print(f"  Browser dir:  {_browser_profile_label(cfg)}")
     console.print(f"  Sessions dir: {cfg.carsi_cookie_dir}")
     console.print("[dim]Next: instsci papers dois.txt --publisher auto[/dim]")
     console.print("[dim]If SSO, 2FA, or CAPTCHA appears, complete it once in the opened browser window.[/dim]")
@@ -543,11 +616,22 @@ def fetch(
     text_only: bool = typer.Option(False, "--text-only", "-t", help="Output only plain text (minimal tokens)."),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass cache."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Use auto (EGO Lite first, Chrome fallback), ego-lite, chrome, cloakbrowser or camoufox."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="Path to the EGO Lite desktop executable."),
 ):
     """Fetch a single paper by DOI or URL."""
     _setup_logging(verbose)
     config = Config.load()
     _ensure_email(config)
+    _apply_browser_flags(
+        config,
+        browser_backend=browser_backend,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     if output:
         config.output_dir = output
 
@@ -581,9 +665,26 @@ def fetch(
         fetcher.close()
 
 
+@app.command("export-easyzot")
+def export_easyzot(
+    run: Path = typer.Argument(help="InstSci output directory with complete/manifest.json."),
+    output: Path | None = typer.Option(None, "--output", "-o", help="New directory. Defaults to complete/easyzot."),
+):
+    """Prepare offline EasyZot attachment previews without opening or changing a library."""
+    from .easyzot_adapter import export_inputs
+
+    try:
+        result = export_inputs(run, output)
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+    console.print(result["counts"])
+    console.print(f"EasyZot inputs: {(output or run / 'complete' / 'easyzot').resolve()}", markup=False)
+
+
 @app.command("queue")
 def queue(
-    file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
+    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
     output: str = typer.Option("", "--output", "-o", help="New directory for publisher CSVs and queue.json."),
 ):
     """Plan publisher groups offline and retain unresolved rows for correction."""
@@ -602,7 +703,7 @@ def queue(
 
 @app.command()
 def batch(
-    file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
+    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
     output: str = typer.Option("", "--output", "-o", help="Output directory."),
     format: str = typer.Option("json", "--format", "-f", help="Output format: json, markdown, text."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging."),
@@ -681,7 +782,7 @@ def est_batch(
     attempt_cache: str = typer.Option("", "--attempt-cache", help="JSONL attempt cache path. Defaults to attempts.jsonl in the run directory."),
     skip_attempted: bool = typer.Option(False, "--skip-attempted", help="Skip DOIs already present in the attempt cache."),
 ):
-    """Download recent Environmental Science & Technology articles through ACS/CloakBrowser."""
+    """Download recent Environmental Science & Technology articles through ACS/browser."""
     from .acs_batch import ACSCloakBatchDownloader, fetch_est_records
 
     cfg = Config.load()
@@ -696,7 +797,7 @@ def est_batch(
 
     console.print(f"[green]Found {len(records)} DOI records.[/green]")
     console.print(f"[bold]Output:[/bold] {run_dir}")
-    console.print("[dim]If a CloakBrowser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
+    console.print("[dim]If a browser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
 
     downloader = ACSCloakBatchDownloader(
         cfg,
@@ -725,15 +826,15 @@ def est_batch(
 
 @app.command("publisher-batch")
 def publisher_batch(
-    file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
+    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
     publisher: str = typer.Option("acs", "--publisher", "-p", help="Publisher profile key, e.g. acs, elsevier, wiley, or ieee."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
-    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent CloakBrowser profile directory."),
+    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent browser profile directory."),
     retry_failed: bool = typer.Option(True, "--retry/--no-retry", help="Retry known transient failures once after a cooldown."),
-    institution: str = typer.Option("", "--institution", help="Subscription institution search text. Omit to use configured institution or prompt."),
+    institution: str = typer.Option("", "--institution", help="Subscription institution search text. Optional for campus IP access. Supply for SSO when needed."),
     login_timeout: int = typer.Option(900, "--login-timeout", help="Seconds to wait for manual SSO/2FA completion."),
     pdf_timeout: int = typer.Option(60, "--pdf-timeout", help="Seconds to wait for each candidate PDF navigation."),
-    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible CloakBrowser profile."),
+    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible browser profile."),
     include_supplementary: bool = typer.Option(False, "--include-supplementary/--no-include-supplementary", help="Also download appendices or supplementary/supporting-information files when available."),
     supplementary_only: bool = typer.Option(False, "--supplementary-only/--no-supplementary-only", help="Download supplementary/supporting files without first capturing the main PDF."),
     supplementary_fast: bool = typer.Option(False, "--supplementary-fast/--no-supplementary-fast", help="Use publisher-specific supplementary shortcuts and shorter attachment waits when available."),
@@ -743,8 +844,13 @@ def publisher_batch(
     broker: bool = typer.Option(True, "--broker/--no-broker", help="Use the long-lived publisher session broker by default."),
     broker_ttl: int = typer.Option(259200, "--broker-ttl", help="Seconds to keep an auto-started broker alive."),
     detach: bool = typer.Option(False, "--detach", help="Submit to the long-lived broker and return immediately."),
+    network: str = typer.Option("", "--network", help="Publisher network: auto (managed browsers start direct), direct or system."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Use auto (EGO Lite first, Chrome fallback), ego-lite, chrome, cloakbrowser or camoufox."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="Path to the EGO Lite desktop executable."),
 ):
-    """Download a DOI list through a named publisher profile and CloakBrowser."""
+    """Download a DOI list through a named publisher profile and browser."""
     from .publisher_batch import PublisherBatchDownloader
     from .publisher_profiles import get_publisher_profile
 
@@ -764,36 +870,46 @@ def publisher_batch(
         raise typer.Exit(1) from exc
 
     cfg = Config.load()
-    if browser_profile:
-        cfg.chrome_profile_dir = browser_profile
     include_supplementary = bool(include_supplementary or supplementary_only)
     carsi_portal_preauth = _normalize_carsi_portal_preauth(
         profile=profile,
         supplementary_only=supplementary_only,
         carsi_portal_preauth=carsi_portal_preauth,
     )
-    if supplementary_only and not institution.strip():
-        institution = _configured_subscription_institution(cfg)
-    else:
+    # IP-authorized campuses and existing sessions may need no SSO at all.
+    if institution.strip() or carsi_portal_preauth:
         institution = _resolve_subscription_institution(cfg, institution)
+    else:
+        institution = _configured_subscription_institution(cfg)
+    if browser_profile:
+        cfg.chrome_profile_dir = browser_profile
+    _apply_browser_flags(
+        cfg,
+        browser_backend=browser_backend, network=network,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     institution_aliases = _configured_institution_aliases(cfg, institution)
     profile_key = publisher_profile_key(profile.name)
     run_dir = Path(output) if output else Path("downloads") / f"{profile_key}_{len(records)}" / f"cloak_{datetime.now():%Y%m%d_%H%M%S}"
     console.print(f"[bold]Publisher profile:[/bold] {profile.name}")
     console.print(f"[bold]Found {len(records)} DOI records.[/bold]")
     console.print(f"[bold]Output:[/bold] {run_dir}")
-    console.print(f"[bold]Browser profile:[/bold] {cfg.chrome_profile_dir}")
+    console.print(f"[bold]Browser profile:[/bold] {_browser_profile_label(cfg)}")
+    console.print(f"[bold]Publisher network:[/bold] {cfg.publisher_network}")
     if supplementary_only:
         console.print("[bold]Supplementary mode:[/bold] attachments only; primary PDF capture is skipped.")
-    console.print("[dim]If a CloakBrowser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
+    console.print("[dim]If a browser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
 
-    broker_publisher = profile_key
+    broker_publisher = _broker_key_for_profile(profile)
     if detach and not broker:
         console.print("[red]--detach requires the long-lived session broker. Remove --no-broker.[/red]")
         raise typer.Exit(1)
     if broker:
         from . import session_broker
 
+        broker_publisher = _select_session_broker(broker_publisher, cfg, institution)
         if _ensure_session_broker(
             broker_publisher=broker_publisher,
             cfg=cfg,
@@ -818,7 +934,7 @@ def publisher_batch(
                     include_supplementary=include_supplementary,
                     supplementary_only=supplementary_only,
                     supplementary_fast=supplementary_fast,
-                    command=" ".join(sys.argv),
+                    command="instsci publisher-batch",
                     retry_failed=retry_failed,
                     target_verified=target_verified,
                     attempt_cache=attempt_cache,
@@ -835,6 +951,7 @@ def publisher_batch(
             )
             summary = session_broker.submit_broker_job(
                 publisher=broker_publisher,
+                target_publisher=_broker_key_for_profile(profile),
                 records=_record_payload(records),
                 output_dir=str(run_dir),
                 institution=institution,
@@ -852,6 +969,7 @@ def publisher_batch(
                 attempt_cache=attempt_cache,
                 skip_attempted=skip_attempted,
                 timeout_seconds=timeout_seconds,
+                tracking=_tracking(cfg, "instsci publisher-batch"), on_submitted=_print_job_submitted,
             )
             _print_publisher_download_summary(summary, supplementary_only=supplementary_only)
             if summary.get("attempt_cache"):
@@ -860,7 +978,8 @@ def publisher_batch(
                 console.print("[yellow]Some items failed or were unverified; see the run manifest and diagnostics folders.[/yellow]")
                 raise typer.Exit(2)
             return
-        console.print("[yellow]Session broker did not start; falling back to one-shot browser workflow.[/yellow]")
+        console.print("[red]Session broker did not start. Check its log before retrying.[/red]")
+        raise typer.Exit(1)
 
     downloader = PublisherBatchDownloader(
         cfg,
@@ -891,16 +1010,17 @@ def publisher_batch(
 
 @app.command("papers")
 def papers(
-    file: Path = typer.Argument(help="UTF-8 DOI list, CSV or TSV file."),
+    file: Path = typer.Argument(help="DOI list, CSV, TSV, RIS, JSON, ScanSci .queue, or XLSX/BibTeX with instsci[lists]."),
     publisher: str = typer.Option("auto", "--publisher", "-p", help="Publisher profile, or 'auto' to infer from DOI prefixes."),
     output: str = typer.Option("", "--output", "-o", help="Run output directory."),
-    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent CloakBrowser profile directory."),
-    institution: str = typer.Option("", "--institution", help="Subscription institution search text. Omit to use configured institution or prompt."),
+    resolve: bool = typer.Option(True, "--resolve/--no-resolve", help="Check DOI redirects for unknown or conflicting publisher hints."),
+    browser_profile: str = typer.Option("", "--browser-profile", help="Override the persistent browser profile directory."),
+    institution: str = typer.Option("", "--institution", help="Subscription institution search text. Optional for campus IP access. Supply for SSO when needed."),
     login_timeout: int = typer.Option(900, "--login-timeout", help="Seconds to wait for manual SSO/CAPTCHA completion."),
     pdf_timeout: int = typer.Option(90, "--pdf-timeout", help="Seconds to wait for each PDF navigation."),
     post_login_hold: int = typer.Option(0, "--post-login-hold", help="Seconds to keep the authorized article page open before PDF capture."),
     post_run_hold: int = typer.Option(0, "--post-run-hold", help="Seconds to keep the browser page open after capture or failure."),
-    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible CloakBrowser profile."),
+    carsi_portal_preauth: bool = typer.Option(False, "--carsi-portal-preauth/--no-carsi-portal-preauth", help="Open the CARSI resource portal first in the same visible browser profile."),
     include_supplementary: bool = typer.Option(False, "--include-supplementary/--no-include-supplementary", help="Also download appendices or supplementary/supporting-information files when available."),
     supplementary_only: bool = typer.Option(False, "--supplementary-only/--no-supplementary-only", help="Download supplementary/supporting files without first capturing the main PDF."),
     supplementary_fast: bool = typer.Option(False, "--supplementary-fast/--no-supplementary-fast", help="Use publisher-specific supplementary shortcuts and shorter attachment waits when available."),
@@ -909,6 +1029,11 @@ def papers(
     broker: bool = typer.Option(True, "--broker/--no-broker", help="Use the long-lived publisher session broker by default."),
     broker_ttl: int = typer.Option(259200, "--broker-ttl", help="Seconds to keep an auto-started broker alive."),
     detach: bool = typer.Option(False, "--detach", help="Submit to the long-lived broker and return immediately."),
+    network: str = typer.Option("", "--network", help="Publisher network: auto (managed browsers start direct), direct or system."),
+    browser_backend: str = typer.Option("", "--browser-backend", help="Use auto (EGO Lite first, Chrome fallback), ego-lite, chrome, cloakbrowser or camoufox."),
+    browser_headless: bool = typer.Option(False, "--browser-headless", help="Run the browser headless (institutional SSO needs a visible window)."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="ego lite CDP endpoint, e.g. http://127.0.0.1:9351."),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable", help="Path to the EGO Lite desktop executable."),
 ):
     """Recommended browser workflow for closed-access publisher PDFs."""
     from .publisher_batch import PublisherBatchDownloader
@@ -922,40 +1047,69 @@ def papers(
         console.print("[yellow]No DOIs found in file.[/yellow]")
         raise typer.Exit(0)
 
-    profile = _resolve_papers_profile(records, publisher)
+    from .publisher_profiles import PUBLISHER_PROFILES
+    from .publisher_workflow import execute_job
+    from .routing import partition, plan_routes
+
+    try:
+        routes = plan_routes(records, publisher, resolve=resolve)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--publisher") from exc
+    groups = partition(records, routes)
+    profile = next((PUBLISHER_PROFILES[key] for key in groups if key != "unknown"), None)
+    mixed_routes = routes if len(groups) > 1 or "unknown" in groups else None
+    if mixed_routes:
+        console.print("Publisher groups: " + ", ".join(f"{k} ({len(batch)})" for k, batch in groups.items()))
+    label = "auto" if mixed_routes else profile.name
+    profile_key = "auto" if mixed_routes else _broker_key_for_profile(profile)
+    run_dir = Path(output) if output else Path("downloads") / f"papers_{profile_key}_{len(records)}" / f"browser_{datetime.now():%Y%m%d_%H%M%S}"
+    if profile is None:
+        summary = execute_job(Config(), {
+            "publisher": "auto", "routes": routes, "records": _record_payload(records), "output_dir": str(run_dir),
+            "supplementary_only": supplementary_only,
+        }, None)
+        _print_publisher_download_summary(summary)
+        raise typer.Exit(2)
 
     cfg = Config.load()
-    if browser_profile:
-        cfg.chrome_profile_dir = browser_profile
     include_supplementary = bool(include_supplementary or supplementary_only)
-    carsi_portal_preauth = _normalize_carsi_portal_preauth(
+    carsi_portal_preauth = carsi_portal_preauth if mixed_routes else _normalize_carsi_portal_preauth(
         profile=profile,
         supplementary_only=supplementary_only,
         carsi_portal_preauth=carsi_portal_preauth,
     )
-    if supplementary_only and not institution.strip():
-        institution = _configured_subscription_institution(cfg)
-    else:
+    # IP-authorized campuses and existing sessions may need no SSO at all.
+    if institution.strip() or carsi_portal_preauth:
         institution = _resolve_subscription_institution(cfg, institution)
+    else:
+        institution = _configured_subscription_institution(cfg)
+    if browser_profile:
+        cfg.chrome_profile_dir = browser_profile
+    _apply_browser_flags(
+        cfg,
+        browser_backend=browser_backend, network=network,
+        browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url,
+        ego_lite_executable=ego_lite_executable,
+    )
     institution_aliases = _configured_institution_aliases(cfg, institution)
-    profile_key = publisher_profile_key(profile.name)
-    run_dir = Path(output) if output else Path("downloads") / f"papers_{profile_key}_{len(records)}" / f"browser_{datetime.now():%Y%m%d_%H%M%S}"
-
-    console.print(f"[bold]Recommended route:[/bold] browser-based publisher workflow ({profile.name})")
+    console.print(f"[bold]Recommended route:[/bold] browser-based publisher workflow ({label})")
     console.print("[dim]Complete SSO, 2FA, or CAPTCHA in the opened browser window; InstSci continues automatically.[/dim]")
     console.print(f"[bold]Found {len(records)} DOI records.[/bold]")
     console.print(f"[bold]Output:[/bold] {run_dir}")
-    console.print(f"[bold]Browser profile:[/bold] {cfg.chrome_profile_dir}")
+    console.print(f"[bold]Browser profile:[/bold] {_browser_profile_label(cfg)}")
+    console.print(f"[bold]Publisher network:[/bold] {cfg.publisher_network}")
     if supplementary_only:
         console.print("[bold]Supplementary mode:[/bold] attachments only; primary PDF capture is skipped.")
 
-    broker_publisher = profile_key
+    broker_publisher = _broker_key_for_profile(profile)
     if detach and not broker:
         console.print("[red]--detach requires the long-lived session broker. Remove --no-broker.[/red]")
         raise typer.Exit(1)
     if broker:
         from . import session_broker
 
+        broker_publisher = _select_session_broker(broker_publisher, cfg, institution)
         if _ensure_session_broker(
             broker_publisher=broker_publisher,
             cfg=cfg,
@@ -980,7 +1134,8 @@ def papers(
                     include_supplementary=include_supplementary,
                     supplementary_only=supplementary_only,
                     supplementary_fast=supplementary_fast,
-                    command=" ".join(sys.argv),
+                    command="instsci papers",
+                    routes=mixed_routes,
                     retry_failed=retry_failed,
                 )
                 _print_job_submitted(job)
@@ -988,10 +1143,13 @@ def papers(
 
             timeout_seconds = max(
                 120,
-                login_timeout + (login_timeout if carsi_portal_preauth else 0) + len(records) * (pdf_timeout + post_login_hold + post_run_hold + 60),
+                len(groups) * login_timeout * (2 if carsi_portal_preauth else 1) + len(records) * (pdf_timeout + post_login_hold + post_run_hold + 60),
             )
             summary = session_broker.submit_broker_job(
                 publisher=broker_publisher,
+                target_publisher="auto" if mixed_routes else _broker_key_for_profile(profile),
+                routes=mixed_routes, tracking=_tracking(cfg, "instsci papers"),
+                on_submitted=_print_job_submitted,
                 records=_record_payload(records),
                 output_dir=str(run_dir),
                 institution=institution,
@@ -1009,10 +1167,11 @@ def papers(
             )
             _print_publisher_download_summary(summary, supplementary_only=supplementary_only)
             if summary["missing"] or summary.get("unverified", 0):
-                console.print("[yellow]Some items need manual CAPTCHA/login attention; rerun the same command after completing it.[/yellow]")
+                console.print("[yellow]See the run manifest for unsuccessful and unattempted items.[/yellow]")
                 raise typer.Exit(2)
             return
-        console.print("[yellow]Session broker did not start; falling back to one-shot browser workflow.[/yellow]")
+        console.print("[red]Session broker did not start. Check its log before retrying.[/red]")
+        raise typer.Exit(1)
 
     downloader = PublisherBatchDownloader(
         cfg,
@@ -1028,15 +1187,24 @@ def papers(
         supplementary_only=supplementary_only,
         supplementary_fast=supplementary_fast,
     )
-    summary = downloader.run_records(
-        records,
-        run_dir,
-        retry_failed=retry_failed,
-        concurrency=concurrency,
-    )
+    if mixed_routes:
+        context = downloader._launch_context(require_interactive_browser=True)
+        try:
+            summary = execute_job(cfg, {
+                "publisher": "auto", "routes": routes, "records": _record_payload(records),
+                "output_dir": str(run_dir), "institution": institution, "institution_aliases": institution_aliases,
+                "login_timeout": login_timeout, "pdf_timeout": pdf_timeout, "post_login_hold": post_login_hold,
+                "post_run_hold": post_run_hold, "carsi_portal_preauth": carsi_portal_preauth,
+                "include_supplementary": include_supplementary, "supplementary_only": supplementary_only,
+                "supplementary_fast": supplementary_fast, "retry_failed": retry_failed,
+            }, context)
+        finally:
+            context.close()
+    else:
+        summary = downloader.run_records(records, run_dir, retry_failed=retry_failed, concurrency=concurrency)
     _print_publisher_download_summary(summary, supplementary_only=supplementary_only)
     if summary["missing"] or summary.get("unverified", 0):
-        console.print("[yellow]Some items need manual CAPTCHA/login attention; rerun the same command after completing it.[/yellow]")
+        console.print("[yellow]See the run manifest for unsuccessful and unattempted items.[/yellow]")
         raise typer.Exit(2)
 
 
@@ -1048,9 +1216,9 @@ def jobs_list(
     """List recent long-running InstSci jobs."""
     from . import job_store
 
-    jobs = [job_store.refresh_job(job) for job in job_store.list_jobs(limit=limit)]
+    jobs = [job_store.refresh_job(job, persist=False) for job in job_store.list_jobs(limit=limit)]
     if json_output:
-        console.print(json.dumps(jobs, ensure_ascii=False, indent=2))
+        typer.echo(json.dumps(jobs, ensure_ascii=False, indent=2))
         return
     _print_jobs_table(jobs)
 
@@ -1064,9 +1232,9 @@ def jobs_status(
     from . import job_store
 
     if not job_id:
-        jobs = [job_store.refresh_job(job) for job in job_store.list_jobs(limit=20)]
+        jobs = [job_store.refresh_job(job, persist=False) for job in job_store.list_jobs(limit=20)]
         if json_output:
-            console.print(json.dumps(jobs, ensure_ascii=False, indent=2))
+            typer.echo(json.dumps(jobs, ensure_ascii=False, indent=2))
         else:
             _print_jobs_table(jobs)
         return
@@ -1078,10 +1246,16 @@ def jobs_status(
         raise typer.Exit(1) from exc
 
     if json_output:
-        console.print(json.dumps(job, ensure_ascii=False, indent=2))
+        typer.echo(json.dumps(job, ensure_ascii=False, indent=2))
         return
 
     _print_jobs_table([job])
+    if live := job.get("progress"):
+        console.print(f"Current step: {live['stage']} · {live.get('publisher', '')} · {live.get('doi', '')} · {live.get('host', '')}", markup=False)
+        if live.get("wait_id"):
+            if live.get("wait_started_at"):
+                console.print(f"Waiting for {max(0, int(time.time() - live['wait_started_at']))} seconds.")
+            console.print(f"Bring tab to front: instsci jobs focus {job['id']}")
     summary = job.get("summary") or {}
     if summary:
         console.print(
@@ -1107,10 +1281,8 @@ def jobs_tail(
         raise typer.Exit(1) from exc
 
     output_dir = Path(str(job.get("output_dir") or ""))
-    partial_path = output_dir / "primary" / "summary_partial.json"
-    if partial_path.exists():
-        partial = json.loads(partial_path.read_text(encoding="utf-8"))
-        console.print(f"[bold]Partial results:[/bold] {len(partial)} records ({partial_path})")
+    if "partial_count" in job:
+        console.print(f"[bold]Partial results:[/bold] {job['partial_count']} records ({output_dir})")
 
     for path in job_store.broker_log_paths(str(job.get("broker_publisher") or job.get("publisher") or "")):
         tail = job_store.read_tail(path, lines=lines)
@@ -1125,6 +1297,10 @@ def jobs_tail(
 def jobs_resume(
     job_id: str = typer.Argument(help="Job id to resume."),
     output: str = typer.Option("", "--output", "-o", help="Output directory for the resumed run."),
+    institution: str = typer.Option("", "--institution", help="Specify an institution if campus access required sign-in."),
+    browser_profile: str = typer.Option("", "--browser-profile", help="Use a separate persistent profile for this identity."),
+    unknown_publisher: str = typer.Option("", "--unknown-publisher", help="Explicit profile for all unresolved DOIs in this retry."),
+    resolve: bool = typer.Option(False, "--resolve", help="Recheck DOI redirects for unresolved publishers."),
     broker_ttl: int = typer.Option(259200, "--broker-ttl", help="Seconds to keep an auto-started broker alive."),
     transient_only: bool = typer.Option(False, "--transient-only", help="Select only known timeout, network or temporary publisher failures."),
 ):
@@ -1139,7 +1315,29 @@ def jobs_resume(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
 
+    if job.get("status") in {"queued", "running", "pausing", "paused", "waiting", "canceling"}:
+        console.print("[yellow]This job is still active. Use jobs status or jobs continue.[/yellow]")
+        raise typer.Exit(1)
+    old_output = Path(str(job.get("output_dir") or "runs"))
+    run_dir = Path(output) if output else old_output.with_name(f"{old_output.name}_resume_{datetime.now():%Y%m%d_%H%M%S_%f}")
     retry_payload = job_store.retry_records(job, transient_only=transient_only)
+    if not retry_payload and not transient_only and job.get("records") and job.get("output_dir") and (
+        not (old_output / "complete" / "manifest.json").is_file() or not (old_output / "summary.json").is_file()
+    ):
+        # A crash after the last paper may leave no final delivery to open.
+        from .publisher_workflow import execute_job
+
+        if job.get("status") == "stalled":
+            job_store.retire_stalled(job)
+        restored = dict(job, all_records=job["records"], records=[], resume_from=str(old_output.resolve()),
+                        parent_job_id=job_id, output_dir=str(run_dir))
+        summary = execute_job(Config.load(), restored, None)
+        local = job_store.record_local_delivery(job, run_dir, summary)
+        console.print(f"Restored from local files: {local['id']}")
+        _print_publisher_download_summary(summary)
+        if local["status"] != "completed":
+            raise typer.Exit(2)
+        return
     if not retry_payload:
         console.print("[green]No records match the requested resume policy.[/green]")
         return
@@ -1149,21 +1347,54 @@ def jobs_resume(
         console.print("[red]Job is missing broker publisher metadata.[/red]")
         raise typer.Exit(1)
     try:
-        broker_publisher = publisher_profile_key(broker_publisher)
+        broker_publisher = publisher_profile_key(broker_publisher.split("--", 1)[0])
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
 
+    from .routing import plan_routes
+
+    target = job.get("publisher") or broker_publisher
+    routes = dict(job.get("routes") or {})
+    records = [PaperRecord(**record) for record in retry_payload]
+    pending = [r for r in records if routes.get(r.doi.casefold()) == "unknown"]
+    if (unknown_publisher or resolve) and not pending:
+        raise typer.BadParameter("No unresolved publisher in the selected records.")
+    if pending and (unknown_publisher or resolve):
+        try:
+            routes.update(plan_routes(pending, unknown_publisher or "auto", resolve=resolve))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--unknown-publisher") from exc
+    if routes:
+        target = next((routes[r.doi.casefold()] for r in records
+                       if routes.get(r.doi.casefold(), "unknown") != "unknown"), "")
+        if not target:
+            console.print("No publisher identified. Use --resolve or specify --unknown-publisher for these DOIs.")
+            raise typer.Exit(2)
+    profile = get_publisher_profile(broker_publisher if target == "auto" else target)
     cfg = Config.load()
-    browser_profile = str(job.get("browser_profile") or "")
+    browser_profile = browser_profile or str(job.get("browser_profile") or "")
     if browser_profile:
         cfg.chrome_profile_dir = browser_profile
-    institution = str(job.get("institution") or _configured_subscription_institution(cfg))
-    if not institution:
-        console.print("[red]Job has no institution metadata. Pass a new papers command with --institution.[/red]")
-        raise typer.Exit(1)
-    institution_aliases = tuple(job.get("institution_aliases") or _configured_institution_aliases(cfg, institution))
+    previous = str(job.get("institution") or "")
+    institution = institution.strip() or previous or _configured_subscription_institution(cfg)
+    if job.get("publisher_network"):
+        cfg.publisher_network = job["publisher_network"]
+    if institution == previous and job.get("institution_aliases"):
+        institution_aliases = tuple(job["institution_aliases"])
+    elif institution and institution != _configured_subscription_institution(cfg):
+        institution_aliases = (institution,)
+    else:
+        institution_aliases = _configured_institution_aliases(cfg, institution)
 
+    if job.get("browser_backend"):
+        cfg.browser_backend = job["browser_backend"]
+    broker_publisher = _select_session_broker(
+        _broker_key_for_profile(profile), cfg, institution,
+    )
+    # Retire the orphan only once the follow-up has a valid route.
+    if job.get("status") == "stalled":
+        job_store.retire_stalled(job)
     if not _ensure_session_broker(
         broker_publisher=broker_publisher,
         cfg=cfg,
@@ -1173,10 +1404,6 @@ def jobs_resume(
         console.print(f"[red]Session broker did not start: {broker_publisher}[/red]")
         raise typer.Exit(1)
 
-    old_output = Path(str(job.get("output_dir") or "runs"))
-    run_dir = Path(output) if output else old_output.with_name(f"{old_output.name}_resume_{datetime.now():%Y%m%d_%H%M%S}")
-    records = [PaperRecord(**record) for record in retry_payload]
-    profile = get_publisher_profile(broker_publisher)
     resumed = _enqueue_papers_job(
         profile=profile,
         broker_publisher=broker_publisher,
@@ -1195,6 +1422,9 @@ def jobs_resume(
         supplementary_fast=bool(job.get("supplementary_fast")),
         command=f"instsci jobs resume {job_id}",
         parent_job_id=job_id,
+        routes=routes or None,
+        all_records=job["records"],
+        resume_from=str(old_output.resolve()) if job.get("output_dir") else "",
         retry_failed=bool(job.get("retry_failed", True)),
         target_verified=int(job.get("target_verified") or 0),
         attempt_cache=str(job.get("attempt_cache") or ""),
@@ -1203,22 +1433,43 @@ def jobs_resume(
     _print_job_submitted(resumed)
 
 
-@jobs_app.command("cancel")
-def jobs_cancel(job_id: str = typer.Argument(help="Queued job id to cancel.")):
-    """Cancel a queued job record."""
+def _job_control(job_id: str, action: str) -> None:
     from . import job_store
-
     try:
-        job = job_store.refresh_job(job_store.load_job(job_id), persist=False)
-    except FileNotFoundError as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1) from exc
+        job = job_store.control_job(job_id, action)
+    except (FileNotFoundError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"Job {job['id']} · {action} requested · {job['status']}")
 
-    status = str(job.get("status") or "")
-    job = job_store.cancel_job(job)
-    console.print(f"[green]Canceled job:[/green] {job['id']}")
-    if status == "running":
-        console.print("[yellow]The broker may already be processing this job. Use session-broker-stop if you need to stop the browser worker.[/yellow]")
+
+@jobs_app.command("cancel")
+def jobs_cancel(job_id: str):
+    """Cancel this job at the next safe step, keeping completed papers."""
+    _job_control(job_id, "cancel")
+
+
+@jobs_app.command("pause")
+def jobs_pause(job_id: str):
+    """Pause before the next action or during an interactive wait."""
+    _job_control(job_id, "pause")
+
+
+@jobs_app.command("continue")
+def jobs_continue(job_id: str):
+    """Continue a paused job in its current browser."""
+    _job_control(job_id, "continue")
+
+
+@jobs_app.command("focus")
+def jobs_focus(job_id: str):
+    """Bring the current waiting browser tab to the front."""
+    _job_control(job_id, "focus")
+
+
+@jobs_app.command("skip")
+def jobs_skip(job_id: str):
+    """Skip the paper currently waiting for a manual browser step."""
+    _job_control(job_id, "skip")
 
 
 @app.command("session-broker-status")
@@ -1234,6 +1485,8 @@ def session_broker_status(
     payload = {
         "publisher": publisher,
         "status": "running" if running else "stopped",
+        "backend": state.get("backend", "") if state else "",
+        "verified_publishers": state.get("verified_publishers", []) if state else [],
         "pid": state.get("pid", "") if state else "",
         "profile_dir": state.get("profile_dir", "") if state else "",
         "queue_dir": state.get("queue_dir", "") if state else "",
@@ -1246,12 +1499,16 @@ def session_broker_status(
     table = Table(title="InstSci Session Broker")
     table.add_column("Publisher")
     table.add_column("Status")
+    table.add_column("Backend")
+    table.add_column("Verified publishers")
     table.add_column("PID")
     table.add_column("Profile", overflow="fold")
     table.add_column("Queue", overflow="fold")
     table.add_row(
         str(payload["publisher"]),
         str(payload["status"]),
+        str(payload["backend"]),
+        ", ".join(payload["verified_publishers"]),
         str(payload["pid"]),
         str(payload["profile_dir"]),
         str(payload["queue_dir"]),
@@ -1277,20 +1534,29 @@ def session_broker_run(
     browser_profile: str = typer.Option("", "--browser-profile"),
     institution: str = typer.Option("", "--institution"),
     ttl: int = typer.Option(259200, "--ttl"),
+    network: str = typer.Option("", "--network", help="Publisher network: auto (managed browsers start direct), direct or system."),
+    browser_backend: str = typer.Option("", "--browser-backend"),
+    browser_headless: bool = typer.Option(False, "--browser-headless"),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url"),
+    ego_lite_executable: str = typer.Option("", "--ego-lite-executable"),
 ):
     """Run the long-lived broker loop. Internal command."""
-    from .publisher_batch import PaperRecord, PublisherBatchDownloader
+    from .publisher_batch import PublisherBatchDownloader
     from .publisher_profiles import get_publisher_profile
-    from .session_broker import BrokerState, broker_dir, broker_stop_path, write_broker_state
+    from .session_broker import BrokerState, broker_dir, broker_stop_path, session_scope, write_broker_state, write_json
+    from .job_control import JobControl
+    from .publisher_workflow import execute_job
 
     cfg = Config.load()
     if browser_profile:
         cfg.chrome_profile_dir = browser_profile
+    _apply_browser_flags(
+        cfg, browser_backend=browser_backend, network=network, browser_headless=browser_headless,
+        ego_lite_cdp_url=ego_lite_cdp_url, ego_lite_executable=ego_lite_executable,
+    )
     institution = institution.strip() or _configured_subscription_institution(cfg)
-    if institution:
-        institution = _resolve_subscription_institution(cfg, institution, prompt=False)
     institution_aliases = _configured_institution_aliases(cfg, institution)
-    profile = get_publisher_profile(publisher)
+    profile = get_publisher_profile(publisher.split("--")[0])
     root = broker_dir(publisher)
     queue_dir = root / "queue"
     queue_dir.mkdir(parents=True, exist_ok=True)
@@ -1302,8 +1568,8 @@ def session_broker_run(
         started_at=datetime.now().isoformat(timespec="seconds"),
         ttl_seconds=ttl,
         heartbeat_at=datetime.now().isoformat(timespec="seconds"),
+        backend=resolve_backend(cfg),
     )
-    write_broker_state(state)
     downloader = PublisherBatchDownloader(
         cfg,
         profile=profile,
@@ -1312,60 +1578,67 @@ def session_broker_run(
         login_timeout_sec=900,
         pdf_timeout_sec=90,
     )
-    context = downloader._launch_context()
+    context = downloader._launch_context(require_interactive_browser=True)
+    ego = getattr(context, "_instsci_ego_lite", None)
+    if isinstance(ego, dict):
+        state.backend = "ego-lite"
+        state.profile_dir = ego.get("profile_dir", "")
+    elif state.backend == "ego-lite":
+        state.backend = "patchright"
+    state.scope = session_scope(cfg, institution, state.backend)
+    state.network = str(getattr(context, "_instsci_publisher_network", "external"))
     deadline = time.time() + max(1, ttl)
     try:
         while time.time() < deadline and not broker_stop_path(publisher).exists():
+            if context.browser and not context.browser.is_connected():
+                break
             state.heartbeat_at = datetime.now().isoformat(timespec="seconds")
             write_broker_state(state)
-            jobs = sorted(queue_dir.glob("*.json"))
+            jobs = sorted((p for p in queue_dir.glob("*.json") if not p.name.endswith(".done.json")),
+                          key=lambda p: p.stat().st_mtime_ns)
             for job_path in jobs:
-                if job_path.name.endswith(".done.json"):
+                control = JobControl(job_path, backend=state.backend, network=state.network)
+                if not control.canceled and (control.directory / "pause").exists():
                     continue
                 try:
                     job = json.loads(job_path.read_text(encoding="utf-8"))
-                    job["started_at"] = job.get("started_at") or datetime.now().isoformat(timespec="seconds")
-                    job_path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+                    if job.get("id") != job_path.stem:
+                        raise ValueError("Queue filename does not match its job ID")
+                    if control.canceled:
+                        write_json(queue_dir / f"{job_path.stem}.done.json", {"canceled": True, "missing": len(job["records"])})
+                        continue
+                    if job.get("started_at"):
+                        raise ValueError("A previous broker was interrupted. Resume this job from its saved checkpoints.")
+                    job["started_at"] = datetime.now().isoformat(timespec="seconds")
+                    write_json(job_path, job)
                     run_dir = Path(str(job["output_dir"]))
-                    job_downloader = PublisherBatchDownloader(
-                        cfg,
-                        profile=profile,
-                        institution_query=str(job.get("institution") or institution),
-                        institution_aliases=tuple(job.get("institution_aliases") or institution_aliases),
-                        login_timeout_sec=int(job.get("login_timeout") or 900),
-                        pdf_timeout_sec=int(job.get("pdf_timeout") or 90),
-                        post_login_hold_sec=int(job.get("post_login_hold") or 0),
-                        post_run_hold_sec=int(job.get("post_run_hold") or 0),
-                        carsi_portal_preauth=bool(job.get("carsi_portal_preauth")),
-                        include_supplementary=bool(job.get("include_supplementary")),
-                        supplementary_only=bool(job.get("supplementary_only")),
-                        supplementary_fast=bool(job.get("supplementary_fast")),
-                    )
-                    records = [PaperRecord(**record) for record in job.get("records", [])]
-                    summary = job_downloader.run_records_with_context(
-                        context,
-                        records,
-                        run_dir,
-                        retry_failed=bool(job.get("retry_failed", True)),
-                        target_verified=int(job.get("target_verified") or 0) or None,
-                        attempt_cache=str(job.get("attempt_cache") or "") or None,
-                        skip_attempted=bool(job.get("skip_attempted")),
-                    )
+
+                    if job.get("scope") and job["scope"] != state.scope:
+                        raise ValueError("Queued browser scope differs from the active session")
+                    if str(job.get("institution") or institution).strip().casefold() != institution.casefold():
+                        raise ValueError("Queued institution does not match the active browser session")
+                    job["institution"] = institution
+                    job["institution_aliases"] = job.get("institution_aliases") or institution_aliases
+                    summary = execute_job(cfg, job, context, default_publisher=_broker_key_for_profile(profile),
+                                          control=control)
+                    for target, group in summary["groups"].items():
+                        if group.get("new_verified") and target not in state.verified_publishers:
+                            state.verified_publishers.append(target)
+                        elif not group.get("verified_match") and target in state.verified_publishers:
+                            state.verified_publishers.remove(target)
+                    write_broker_state(state)
+                    summary["browser_backend"] = state.backend
+                    summary["publisher_network"] = state.network
                     summary["broker"] = True
+                    summary["manual_waits"] = control.data["manual_waits"]
                     summary["job_id"] = job.get("id", "")
-                    summary["browser_profile_dir"] = cfg.chrome_profile_dir
-                    (run_dir / "summary.json").write_text(
-                        json.dumps(summary, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                    (queue_dir / f"{job['id']}.done.json").write_text(
-                        json.dumps(summary, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
+                    summary["browser_profile_dir"] = state.profile_dir
+                    write_json(run_dir / "summary.json", summary)
+                    write_json(queue_dir / f"{job['id']}.done.json", summary)
                 except Exception as exc:
                     payload = {"count": 0, "success": 0, "missing": 1, "unverified": 0, "error": f"{type(exc).__name__}: {exc}"}
                     done_name = f"{job_path.stem}.done.json"
-                    (queue_dir / done_name).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    write_json(queue_dir / done_name, payload)
                 finally:
                     job_path.unlink(missing_ok=True)
             time.sleep(2)
@@ -1374,6 +1647,78 @@ def session_broker_run(
             context.close()
         except Exception:
             pass
+
+
+@app.command("doctor")
+def doctor(
+    job_id: str = typer.Option("", "--job", help="Include redacted per-paper progress for one job."),
+    json_output: bool = typer.Option(False, "--json", help="Print a machine-readable report."),
+):
+    """Check browser, campus routing and job evidence without contacting a publisher."""
+    from .progress import environment, snapshot
+
+    cfg = Config.load()
+    report = environment(cfg)
+    if job_id:
+        try:
+            report["activity"] = snapshot(cfg, job_id)
+        except FileNotFoundError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+
+    console.print(f"Browser preference: {report['preference']} → {report['browser']} "
+                  f"({'available' if report['available'] else 'unavailable'})")
+    console.print(f"Network for new sessions: {report['network_setting']} → {report['planned_route']}")
+    console.print(f"System proxy configured: {report['system_proxy']} · Environment proxy set: {report['environment_proxy']}")
+    console.print("A managed direct session skips explicit proxies. A VPN or TUN can still affect the route.")
+    console.print("Campus entitlement is unknown until the article and PDF are checked in the visible browser.")
+    console.print("Institution configured for SSO." if report["institution_configured"] else
+                  "No institution configured. Campus IP access may work. Supply --institution if login is needed.")
+    for session in report["sessions"]:
+        console.print(f"Live session: {session['browser']} · {session['network']} · "
+                      f"compatible={session['compatible']} · previous verified files={session['previously_verified']}", markup=False)
+    for key, delay in report["cooldown_seconds"].items():
+        console.print(f"Rate limit: {key} · wait {delay}s before retrying.")
+    if job_id:
+        activity = report["activity"]
+        current = next(j for j in activity["jobs"] if j["id"] == job_id)
+        console.print(f"Job: {current['status']} · {current['browser']} · {current['network']}", markup=False)
+        if current["progress"]:
+            live = current["progress"]
+            console.print(f"{live.get('stage')} · {live.get('host')} · {live.get('doi')}", markup=False)
+        for row in activity["papers"]:
+            console.print(f"{row['doi']} · {row['status']} · {row['access_signal'] or 'unknown'} · "
+                          f"{row['reason'] or row['verification'] or 'pending'}", markup=False)
+
+
+@app.command("dashboard")
+def dashboard(
+    port: int = typer.Option(0, "--port", min=0, max=65535, help="Local port. The default picks a free port."),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the dashboard in your default browser."),
+):
+    """Follow local jobs and return to the tab that needs your attention."""
+    from .dashboard import serve
+
+    serve(Config.load(), port, open_browser)
+
+
+@app.command("browser-doctor")
+def browser_doctor(
+    backend: str = typer.Option("", "--backend", help="Probe this backend instead of the configured one."),
+    ego_lite_cdp_url: str = typer.Option("", "--ego-lite-cdp-url", help="Override the ego lite CDP endpoint."),
+):
+    """Report browser backend availability and ego-lite CDP status."""
+    from . import browser_backend
+
+    cfg = Config.load()
+    _apply_browser_flags(cfg, browser_backend=backend, ego_lite_cdp_url=ego_lite_cdp_url)
+    info = browser_backend.browser_info(cfg)
+    info["backends"] = {
+        name: browser_backend.is_available(name, cfg) for name in browser_backend.BACKENDS
+    }
+    typer.echo(json.dumps(info, indent=2, ensure_ascii=False))
 
 
 @app.command("session-doctor")
@@ -1517,7 +1862,7 @@ def identity_policy(
     console.print(f"Default mode: [cyan]{policy['default_mode']}[/cyan]")
     console.print(f"Default identity: [cyan]{policy['default_identity']}[/cyan]")
     required = "required" if policy["subscription_institution"]["required_for_closed_access"] else "optional"
-    console.print(f"Subscription institution: [cyan]{required}[/cyan]")
+    console.print(f"Subscription institution: [cyan]{required}[/cyan] for campus access, required for SSO")
     console.print(f"Preferred off-campus access: [cyan]{policy['preferred_off_campus_access']}[/cyan]")
     console.print(f"Final PDF verdict requires: [cyan]{policy['final_pdf_verdict_requires']}[/cyan]")
 
@@ -1543,7 +1888,7 @@ def identity_policy(
         f"{webvpn['persistence_limits']['cookie_store']['notes']}"
     )
     console.print(
-        "[yellow]Use visible CloakBrowser:[/yellow] "
+        "[yellow]Use visible browser:[/yellow] "
         "keep the same live context for SSO, CAPTCHA, Cloudflare, and PDF-token flows."
     )
 
@@ -1668,6 +2013,7 @@ def config_cmd(
     show: bool = typer.Option(True, "--show", help="Show current config."),
     set_email: str = typer.Option("", "--email", help="Set email for Unpaywall API."),
     set_output: str = typer.Option("", "--output-dir", help="Set default output directory."),
+    library_resolver: str = typer.Option("", "--library-resolver", help="HTTPS OpenURL resolver base, or 'off' to clear."),
     set_access_url: str = typer.Option("", "--access-url", help="Set institutional access gateway URL."),
     set_webvpn_url: str = typer.Option("", "--webvpn-url", help="Legacy gateway URL option.", hidden=True),
     set_school: str = typer.Option("", "--school", help="Set school (use 'instsci schools' to list)."),
@@ -1687,6 +2033,14 @@ def config_cmd(
     """View or update configuration."""
     cfg = Config.load()
     changed = False
+
+    if library_resolver:
+        from .progress import library_url
+        if library_resolver != "off" and not library_url(library_resolver, "10.0000/example"):
+            raise typer.BadParameter("Use an HTTPS resolver base without credentials, parameters or fragments.")
+        cfg.library_resolver = "" if library_resolver == "off" else library_resolver
+        changed = True
+        console.print("Library lookup enabled." if cfg.library_resolver else "Library lookup cleared.")
 
     if set_email:
         cfg.email = set_email
@@ -1773,7 +2127,7 @@ def config_cmd(
     if changed:
         cfg.save()
 
-    has_setter = any([set_email, set_output, set_access_url, set_webvpn_url, set_school,
+    has_setter = any([set_email, set_output, library_resolver, set_access_url, set_webvpn_url, set_school,
                       set_institution_cn, set_institution_en,
                       set_connector_url, set_proxy_url,
                        set_elsevier_key, set_elsevier_token,

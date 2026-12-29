@@ -10,16 +10,16 @@
 
 <a id="中文"></a>
 
-**需要用学校或图书馆权限下载论文 PDF 时**，InstSci 会先查找开放版本。若需要登录，由你在可见浏览器中完成机构认证。
+**用学校或图书馆的订阅权限获取论文 PDF。** InstSci 可以先查找开放版本，也可以把跨出版社的文献清单交给可见浏览器批量处理。
 
 <p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.3.0-blue.svg" alt="Version 0.3.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-%3E%3D3.10-blue.svg" alt="Python >=3.10"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/MCP-compatible-blue.svg" alt="MCP compatible">
 </p>
 
-[快速开始](#快速开始) · [离线队列](#文献清单与离线队列) · [访问与合规](#访问与合规)
+[快速开始](#快速开始) · [浏览器](#浏览器后端) · [文献清单](#文献清单与离线队列) · [学校配置](#添加或更新学校入口) · [访问与合规](#访问与合规)
 
 </div>
 
@@ -43,22 +43,35 @@ instsci search "perovskite solar cells" --limit 10
 
 ## 单篇与批量下载
 
-在本机配置机构。替换示例学校名和 DOI，先选一篇已获授权的论文。
+用 `fetch` 查找单篇论文。需要用校园网或单位订阅时，把 DOI 每行一条写入 `dois.txt`，用 `papers` 打开出版社页面。在校园网内可以先不填学校。
 
 ```bash
-instsci setup --school "你的学校或机构"
 instsci fetch "10.1038/s41586-020-2649-2"
+instsci papers dois.txt --publisher auto --output ./runs/papers
 ```
 
-已核对过的 DOI 清单可以交给 `papers`。下方前两行分别为前台和后台运行，任选一行。查询后台任务时把 `JOB_ID` 换成实际编号。
+后台任务使用 `--detach`。在本机打开 `dashboard` 查看进度、定位需要登录的窗口或暂停任务。将 `JOB_ID` 换成任务编号。
 
 ```bash
-instsci papers dois.txt --publisher auto --output ./runs/papers
-instsci papers dois.txt --publisher auto --output ./runs/papers --detach
+instsci papers references.csv --publisher auto --output ./runs/reading --detach
+instsci dashboard
 instsci jobs status
 instsci jobs tail JOB_ID
-instsci jobs resume JOB_ID
 ```
+
+### 浏览器后端
+
+Windows 和 macOS 默认优先使用 [EGO Lite](https://lite.ego.app/)。安装后运行 `instsci setup`，缺少 EGO Lite 时会提示官网下载地址。也可以运行 `instsci setup --open-ego-download` 打开下载页。没有安装或启动失败时，自动模式会改用 Chrome（Patchright）。Linux 默认使用 Chrome。
+
+用 `--browser-backend chrome` 临时指定浏览器，用 `instsci setup --browser-backend chrome` 保存偏好，用 `instsci setup --browser-backend auto` 恢复默认。已保存的选择仍然有效。登录和验证期间不会自动换浏览器。
+
+运行 `instsci browser-doctor` 检查安装状态。InstSci 复用专用浏览器目录和兼容的在线会话。需要连接已有窗口时才指定 `--ego-lite-cdp-url`。其他可选后端和安装方法见[浏览器指南](docs/browser-backends.md)。
+
+### 校园网和单位内网
+
+`instsci papers dois.txt --publisher auto` 可先不填学校。程序优先复用兼容的授权会话，新启动的专用 Chrome 和 EGO Lite 默认直连，先打开论文页检查全文权限。只有需要机构登录时才用 `--institution` 指定学校或单位。真人验证和机构登录是两个独立步骤。
+
+`--network direct` 明确要求专用浏览器直连，`--network system` 沿用系统网络。已打开的 EGO Lite 保持原有网络设置。直连不改变系统代理，也无法移除系统 VPN、TUN 或网关转发。详见[浏览器网络设置](docs/browser-backends.md#publisher-network)。
 
 ## 添加或更新学校入口
 
@@ -79,11 +92,13 @@ instsci jobs resume JOB_ID
 
 ## 文献清单与离线队列
 
-`papers --publisher auto` 可识别 Emerald（`10.1108/`）和 Taylor & Francis（`10.1080/`）。也可分别指定 `--publisher emerald` 或 `--publisher tandfonline`。同一出版社的别名和自动识别共用会话。若清单同时包含两家，请先运行 `instsci queue` 分组。实际全文权限和下载结果仍需在可见浏览器中确认。
+`papers --publisher auto` 会按 DOI 去重，在同一浏览器会话里依次处理各家出版社，最后按输入顺序汇总。例如 Emerald（`10.1108/`）和 Taylor & Francis（`10.1080/`）可以放在同一份清单。单独指定时使用 `--publisher emerald` 或 `--publisher tandfonline`。路由识别不代表拥有全文权限。
 
-`batch`、`papers` 和 `publisher-batch` 共用 TXT/CSV/TSV 输入解析：支持 DOI、doi.org 链接和含一个 DOI 的引文行，按 DOI 去重。CSV/TSV 可用 `doi,title,published,url` 表头；`identifier`、`year`、`标题`、`题名`、`年份` 也可识别。表格中的标题会传递给浏览器下载流程。
+- 支持 TXT、CSV、TSV、RIS、JSON、ScanSci `.queue` 和 EasyZot 题录。XLSX 和 BibTeX 需要可选依赖，源码安装用 `pip install -e ".[lists]"`。
+- CSV 或 TSV 可用 `doi,title,published,authors,journal,source_id`。同一个 DOI 对应多个来源条目时只下载一次，逐条回执保存在 `complete/handoff.tsv`。
+- `complete/pdfs/` 保存核验通过的正文，`complete/review/` 保留待复核文件。`complete/missing.queue` 可以交回 ScanSci PDF。`instsci export-easyzot ./runs/reading` 为带有 EasyZot 条目键的结果生成离线预览输入。选条目、查缺件、授权和入库均由 EasyZot 负责。
 
-混合出版社清单可先离线拆分，全程无需登录或发起下载：
+想在下载前核对分组，可以先离线生成队列。
 
 ```bash
 instsci queue references.csv --output ./runs/reading-queue
@@ -91,7 +106,7 @@ instsci queue references.csv --output ./runs/reading-queue
 
 输出目录须为新目录。`queue.json` 记录输入数、重复数、未识别行及各组命令参数 `argv`，每组 CSV 可直接交给 `papers`。未识别行保留原字段和行号；未知出版社 DOI 存入 `unknown.csv`，需补充选择出版社。直接下载遇到未识别行会先停止，便于纠正输入。
 
-出版社分组来自 DOI 前缀预测，权限与 PDF 获取结果仍由浏览器流程确认。当前支持 UTF-8 TXT/CSV/TSV；XLSX、BibTeX、RIS 请先导出 DOI 表格。ScanSci 队列中的 `channel`、`oa_url` 列不会改变 InstSci 的访问路线。
+出版社分组来自 DOI 前缀预测。`papers --no-resolve` 可关闭 DOI 跳转预查。ScanSci 的 `channel` 和 `oa_url` 字段不会覆盖 InstSci 的访问路径。
 
 核对分组后，若输出中有 `acs.csv` 且有访问权限，可再运行下面的命令。
 
@@ -99,11 +114,11 @@ instsci queue references.csv --output ./runs/reading-queue
 instsci papers ./runs/reading-queue/acs.csv --publisher acs --institution "你的学校或机构"
 ```
 
-与 ScanSci PDF 的对照及后续优先级见 [借鉴报告](docs/scansci-adoption.md)。
+详见[批量下载、人工接手和工具衔接](docs/reading-lists.md)与[ScanSci PDF 借鉴记录](docs/scansci-adoption.md)。
 
 ## 访问与合规
 
-InstSci 不接收你的密码。需要 SSO、2FA、验证码或出版社验证时，请在弹出的 CloakBrowser 中手动完成。HTTP 诊断工具只能作为预检查；最终能否拿到出版社 PDF，应以可见浏览器工作流的结果为准。
+InstSci 不接收你的密码。需要 SSO、2FA、验证码或出版社验证时，请在弹出的浏览器中手动完成。HTTP 诊断工具只能作为预检查。最终能否拿到出版社 PDF，应以可见浏览器工作流的结果为准。
 
 登录状态保存在本机。InstSci 复用浏览器配置与长驻会话，可保留 Cookie、站点存储和缓存，并在本地记住最近设置的机构名称及中英文别名。导出的 Cookie 不能完整复现登录状态。密码不由 InstSci 保存。请将配置、浏览器资料、队列及下载结果保留在本机。
 
@@ -114,20 +129,22 @@ InstSci 不接收你的密码。需要 SSO、2FA、验证码或出版社验证�
 - 开放获取优先：Unpaywall、arXiv、OpenAIRE 候选来源；支持 Semantic Scholar 检索与出版社元数据。
 - 机构访问辅助：支持 Shibboleth、OpenAthens、CARSI、WebVPN、EZproxy 等常见路径。
 - 出版社工作流：覆盖 ACM、ACS、AIP、IEEE、IOP、Nature、Oxford、RSC、ScienceDirect、Springer、Wiley 等。
-- 批量下载：可保持可见 CloakBrowser 会话，减少重复登录。
+- 批量下载时复用可见浏览器会话，减少重复登录。
 - Agent 友好：提供 `instsci-mcp`，可接入支持 MCP 的 AI 工具。
 
 ### 失败恢复与 OA 回退
 
-已知临时失败会等待 30 秒后以单线程重试一轮，重试条目之间间隔 5 秒；`--no-retry` 可关闭。登录、验证码、权限和未知失败需按报告处理。broker 重试复用同一个可见浏览器上下文。
+常见临时故障等待 30 秒后单线程重试一次，两篇之间间隔 5 秒。`--no-retry` 可关闭自动重试。遇到限流会单独记录该出版社的冷却时间。登录、验证码和权限问题需要人工处理。
 
 ```bash
+instsci jobs resume JOB_ID
 instsci jobs resume JOB_ID --transient-only
+instsci jobs resume JOB_ID --institution "你的学校或机构"
 ```
 
-普通 `jobs resume` 保留所有未完成记录；`--transient-only` 只选择已识别的临时失败。HTTP 元数据请求会遵守 `Retry-After`；等待超出上限时返回错误供上层处理。
+续跑会核对检查点和文件内容，复用完整且身份匹配的论文。`--transient-only` 只重试临时故障。新任务保留原清单和复用文件，旧目录由用户保留。
 
-`fetch`、`batch` 和 MCP `fetch_paper` 在 Unpaywall 未取得足够正文后查询 OpenAIRE Graph API v3。候选必须匹配目标 DOI，并在实例级别标注开放访问；最多尝试 5 个，复用 OA 下载和字节验证，检查新增候选的 DOI/标题匹配。无需新增 key 或依赖。出版社专用 `papers` 命令继续走现有浏览器流程。
+`fetch`、`batch` 和 MCP `fetch_paper` 在 Unpaywall 未取得足够正文后查询 OpenAIRE Graph API v3。候选必须匹配目标 DOI，并在实例级别标注开放访问。最多尝试 5 个，复用 OA 下载和字节验证，检查新增候选的 DOI/标题匹配。无需新增 key 或依赖。出版社专用 `papers` 命令继续走现有浏览器流程。
 
 ### Elsevier 配置
 
@@ -144,7 +161,7 @@ instsci elsevier-setup --api-key YOUR_ELSEVIER_KEY --validate
 
 The Elsevier API key is a project-wide global setting. Inst Token is optional.
 
-Login persistence is local. InstSci reuses the persistent CloakBrowser profile directory and the long-lived publisher broker so cookies, localStorage, IndexedDB, cache, and live browser state can survive normal batch work. It also remembers the latest configured subscription institution name and optional Chinese/English aliases in local config so later closed-access runs do not ask again.
+Login persistence is local. InstSci reuses the persistent browser profile directory and the long-lived publisher broker so cookies, localStorage, IndexedDB, cache, and live browser state can survive normal batch work. It also remembers the latest configured subscription institution name and optional Chinese/English aliases in local config so later closed-access runs do not ask again.
 
 InstSci does not store your institution password, and exported cookie files are not treated as a complete login state. Runtime state such as `config.json`, `cookies.json`, `chrome-profile/`, `carsi_cookies/`, broker queues, and `runs/` output should remain local and is ignored by Git.
 
@@ -168,7 +185,7 @@ pip install -e .
 帮我安装这个 mcp 和 skill：https://github.com/Rimagination/instsci
 ```
 
-CloakBrowser 浏览器由 InstSci 缓存在项目内的 `instsci/_browsers/cloakbrowser`，该目录不会提交到 Git。
+可选的 CloakBrowser 浏览器缓存在 `instsci/_browsers/cloakbrowser`。Git 会忽略该目录。
 
 MCP：
 

@@ -1,6 +1,8 @@
+from datetime import datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from tests.sample_documents import article_bytes
 import unittest
 from unittest.mock import patch
 
@@ -9,10 +11,16 @@ from typer.testing import CliRunner
 from instsci import job_store
 from instsci.config import Config
 from instsci.cli import app
-from instsci.session_broker import BrokerState, broker_key, pid_is_running, write_broker_state
+from instsci.session_broker import BrokerState, broker_key, pid_is_running, session_scope, write_broker_state
 
 
 class SessionBrokerTests(unittest.TestCase):
+    def setUp(self):
+        # These fixtures model running Chrome brokers on a Chrome-only host.
+        installed = patch("instsci.browser_backend.is_available", side_effect=lambda name, config=None: name == "patchright")
+        installed.start()
+        self.addCleanup(installed.stop)
+
     def test_broker_key_normalizes_publisher_name(self):
         self.assertEqual(broker_key("Science Direct"), "science-direct")
 
@@ -34,7 +42,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             (Path(tmp) / "queue").mkdir()
@@ -51,6 +59,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
                  patch("instsci.session_broker.pid_is_running", return_value=True), \
                  patch("instsci.session_broker.submit_broker_job") as submit:
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
                 submit.return_value = {
                     "count": 1,
@@ -84,7 +93,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             (Path(tmp) / "queue").mkdir()
@@ -101,6 +110,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
                  patch("instsci.session_broker.pid_is_running", return_value=True), \
                  patch("instsci.session_broker.submit_broker_job") as submit:
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
                 submit.return_value = {
                     "count": 1,
@@ -131,7 +141,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             (Path(tmp) / "queue").mkdir()
@@ -148,6 +158,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
                  patch("instsci.session_broker.pid_is_running", return_value=True), \
                  patch("instsci.session_broker.submit_broker_job") as submit:
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
                 submit.return_value = {
                     "count": 1,
@@ -188,7 +199,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(base / "profile"),
                 pid=12345,
                 queue_dir=str(queue_dir),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             config = Config(
@@ -204,6 +215,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", broker_root), \
                  patch("instsci.job_store.JOBS_ROOT", jobs_root), \
                  patch("instsci.session_broker.pid_is_running", return_value=True):
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
 
                 result = runner.invoke(
@@ -260,7 +272,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             (Path(tmp) / "queue").mkdir()
@@ -278,6 +290,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
                  patch("instsci.session_broker.pid_is_running", return_value=True), \
                  patch("instsci.session_broker.submit_broker_job") as submit:
+                state.scope = session_scope(config, "New Example University", "patchright")
                 write_broker_state(state)
                 submit.return_value = {
                     "count": 1,
@@ -310,7 +323,7 @@ class SessionBrokerTests(unittest.TestCase):
         self.assertEqual(submit.call_args.kwargs["institution"], "New Example University")
         self.assertIn("New Example University", submit.call_args.kwargs["institution_aliases"])
 
-    def test_papers_prompts_for_subscription_institution_without_default_tsinghua(self):
+    def test_papers_prompts_for_institution_when_portal_preauth_requested(self):
         runner = CliRunner()
         with TemporaryDirectory() as tmp:
             doi_file = Path(tmp) / "dois.txt"
@@ -328,7 +341,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             (Path(tmp) / "queue").mkdir()
@@ -337,6 +350,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
                  patch("instsci.session_broker.pid_is_running", return_value=True), \
                  patch("instsci.session_broker.submit_broker_job") as submit:
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
                 submit.return_value = {
                     "count": 1,
@@ -351,7 +365,7 @@ class SessionBrokerTests(unittest.TestCase):
 
                 result = runner.invoke(
                     app,
-                    ["papers", str(doi_file), "-p", "elsevier"],
+                    ["papers", str(doi_file), "-p", "elsevier", "--carsi-portal-preauth"],
                     input="Example University\n\n\n",
                 )
 
@@ -376,7 +390,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=86400,
             )
             with patch("instsci.session_broker.BROKER_ROOT", Path(tmp)), \
@@ -397,7 +411,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(Path(tmp) / "profile"),
                 pid=12345,
                 queue_dir=str(Path(tmp) / "queue"),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             with patch("instsci.session_broker.BROKER_ROOT", root), \
@@ -426,7 +440,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(base / "profile"),
                 pid=12345,
                 queue_dir=str(queue_dir),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             config = Config(
@@ -442,6 +456,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", broker_root), \
                  patch("instsci.job_store.JOBS_ROOT", jobs_root), \
                  patch("instsci.session_broker.pid_is_running", return_value=True):
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
 
                 result = runner.invoke(
@@ -483,7 +498,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(base / "profile"),
                 pid=12345,
                 queue_dir=str(queue_dir),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             config = Config(
@@ -499,6 +514,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", broker_root), \
                  patch("instsci.job_store.JOBS_ROOT", jobs_root), \
                  patch("instsci.session_broker.pid_is_running", return_value=True):
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
 
                 result = runner.invoke(
@@ -536,7 +552,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(base / "profile"),
                 pid=12345,
                 queue_dir=str(queue_dir),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             config = Config(
@@ -552,6 +568,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", broker_root), \
                  patch("instsci.job_store.JOBS_ROOT", jobs_root), \
                  patch("instsci.session_broker.pid_is_running", return_value=True):
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
 
                 result = runner.invoke(
@@ -623,7 +640,7 @@ class SessionBrokerTests(unittest.TestCase):
                 profile_dir=str(base / "profile"),
                 pid=12345,
                 queue_dir=str(queue_dir),
-                started_at="2026-06-07T00:00:00",
+                started_at=datetime.now().isoformat(),
                 ttl_seconds=259200,
             )
             output_dir = base / "old-run"
@@ -633,10 +650,12 @@ class SessionBrokerTests(unittest.TestCase):
                 {"doi": "10.1016/good", "title": "", "published": "", "url": ""},
                 {"doi": "10.1016/missing", "title": "", "published": "", "url": ""},
             ]
+            saved = complete_dir / "good.pdf"
+            saved.write_bytes(article_bytes("10.1016/good"))
             (complete_dir / "manifest.json").write_text(
                 json.dumps(
                     [
-                        {"doi": "10.1016/good", "status": "success", "verified_match": True},
+                        {"doi": "10.1016/good", "status": "success", "verified_match": True, "pdf_path": str(saved)},
                         {"doi": "10.1016/missing", "status": "missing", "verified_match": False},
                     ]
                 ),
@@ -675,6 +694,7 @@ class SessionBrokerTests(unittest.TestCase):
                  patch("instsci.session_broker.BROKER_ROOT", broker_root), \
                  patch("instsci.job_store.JOBS_ROOT", jobs_root), \
                  patch("instsci.session_broker.pid_is_running", return_value=True):
+                state.scope = session_scope(config, "Example University", "patchright")
                 write_broker_state(state)
                 job_store.save_job(job)
 

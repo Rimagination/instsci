@@ -1,4 +1,4 @@
-"""Campus institutional access authentication management using CloakBrowser."""
+"""Campus institutional access authentication management using browser."""
 
 import binascii
 import logging
@@ -10,18 +10,7 @@ from urllib.parse import urlparse
 import requests
 from Crypto.Cipher import AES
 
-try:
-    from .cloakbrowser_compat import (
-        ensure_browser_python_supported,
-        prepare_cloakbrowser_runtime,
-    )
-    prepare_cloakbrowser_runtime()
-    from cloakbrowser import launch
-    _HAS_CLOAKBROWSER = True
-except ImportError:
-    launch = None  # type: ignore[assignment]
-    _HAS_CLOAKBROWSER = False
-
+from . import browser_backend
 from .config import Config
 from .session_store import CookieStore
 
@@ -59,12 +48,12 @@ class WebVPNAuth:
 
     @property
     def browser_context(self):
-        """Get the live CloakBrowser context (if browser session is active)."""
+        """Get the live browser context (if browser session is active)."""
         return self._context
 
     @property
     def browser_page(self):
-        """Get the live CloakBrowser page with the active campus access session."""
+        """Get the live browser page with the active campus access session."""
         return self._page
 
     def _browser_launch_args(self) -> list[str]:
@@ -189,32 +178,28 @@ class WebVPNAuth:
         return False
 
     def _browser_login(self) -> bool:
-        """Open CloakBrowser for manual login via campus or EasyConnect portal.
+        """Open a visible browser for manual login via campus or EasyConnect portal.
 
         Uses a persistent browser context so the session survives across runs.
         After the first login, subsequent runs reuse the existing browser profile
         with the campus access session intact.
         """
-        if not _HAS_CLOAKBROWSER:
-            logger.error("cloakbrowser not installed. Run: pip install cloakbrowser")
-            return False
-
         try:
             # Use persistent context to keep the campus session alive across runs.
-            prepare_cloakbrowser_runtime()
-            ensure_browser_python_supported()
-            from cloakbrowser import launch_persistent_context
             profile_dir = self.config.chrome_profile_dir
             Path(profile_dir).mkdir(parents=True, exist_ok=True)
-            self._context = launch_persistent_context(
-                user_data_dir=profile_dir,
-                headless=False, humanize=True,
+            self._context = browser_backend.launch_persistent_context(
+                profile_dir,
+                headless=False,
+                humanize=bool(getattr(self.config, "browser_humanize", True)),
                 args=self._browser_launch_args(),
+                config=self.config,
+                launch_if_needed=bool(getattr(self.config, "ego_lite_auto_launch", False)),
             )
             self._browser = None  # persistent context manages its own browser
             self._page = self._context.new_page()
         except Exception as e:
-            logger.error("Failed to start CloakBrowser: %s", e)
+            logger.error("Failed to start the browser backend: %s", e)
             return False
 
         # Test if persistent context has a valid session by navigating to the gateway base
@@ -329,7 +314,7 @@ class WebVPNAuth:
         return False
 
     def _save_browser_cookies(self):
-        """Save cookies from CloakBrowser to file and load into requests session."""
+        """Save cookies from browser to file and load into requests session."""
         if not self._context:
             return
 
@@ -339,7 +324,7 @@ class WebVPNAuth:
         store.apply_to_session(self.session, cookies)
 
     def _close_browser(self):
-        """Close the CloakBrowser."""
+        """Close the browser."""
         if self._context:
             try:
                 self._context.close()
@@ -407,7 +392,7 @@ class EZProxyAuth:
 
     @property
     def browser_context(self):
-        """Get the live CloakBrowser context (if browser session is active)."""
+        """Get the live browser context (if browser session is active)."""
         return self._context
 
     @property
@@ -450,21 +435,19 @@ class EZProxyAuth:
             return False
 
     def _browser_login(self) -> bool:
-        """Open CloakBrowser for manual EZproxy login."""
-        if not _HAS_CLOAKBROWSER:
-            logger.error("cloakbrowser not installed. Run: pip install cloakbrowser")
-            return False
-
+        """Open a visible browser for manual EZproxy login."""
         try:
-            ensure_browser_python_supported()
-            self._browser = launch(
-                headless=False, humanize=True,
+            self._browser = browser_backend.launch(
+                headless=False,
+                humanize=bool(getattr(self.config, "browser_humanize", True)),
                 args=["--disable-features=CrossOriginOpenerPolicy"],
+                config=self.config,
+                launch_if_needed=bool(getattr(self.config, "ego_lite_auto_launch", False)),
             )
             self._context = self._browser.new_context()
             self._page = self._context.new_page()
         except Exception as e:
-            logger.error("Failed to start CloakBrowser: %s", e)
+            logger.error("Failed to start the browser backend: %s", e)
             return False
 
         self._page.goto(self._proxy_base + TEST_URL, wait_until="domcontentloaded")
@@ -518,7 +501,7 @@ class EZProxyAuth:
         return False
 
     def _save_browser_cookies(self):
-        """Save cookies from CloakBrowser to file."""
+        """Save cookies from browser to file."""
         if not self._context:
             return
         store = CookieStore(self.config.cookie_path)

@@ -125,6 +125,7 @@ ACS_PROFILE = PublisherProfile(
     sample_dois=("10.1021/acs.est.6c00693",),
     base_domains=("pubs.acs.org",),
     institution_input_selectors=(
+        "#institutionSearchInput",
         "input[placeholder='Search By University or Organization']",
         "input[placeholder*='University']",
         "input[placeholder*='Organization']",

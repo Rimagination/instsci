@@ -5,10 +5,10 @@ BROWSER_RETRY_COOLDOWN_SEC = 30
 BROWSER_RETRY_INTERVAL_SEC = 5
 TRANSIENT_REASONS = {
     "pdf_not_captured", "navigation_error", "network_error", "timeout",
-    "rate_limited", "publisher_temporarily_unavailable",
+    "rate_limited", "publisher_temporarily_unavailable", "publisher_cooldown", "skipped_rate_limited",
 }
 HUMAN_ACTION_REASONS = {
-    "sso_required", "auth_required", "reauth_required", "sso_redirect_stalled",
+    "sso_required", "auth_required", "reauth_required", "sso_redirect_stalled", "institution_required",
     "captcha_required", "challenge_or_viewer_timeout",
 }
 

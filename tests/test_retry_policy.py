@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from tests.sample_documents import article_bytes
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -150,8 +151,10 @@ class JobRecoveryTests(unittest.TestCase):
             complete = Path(tmp) / "complete"
             complete.mkdir()
             records = [{"doi": f"10.1021/{key}"} for key in ("done", "timeout", "login", "pending")]
+            saved = complete / "done.pdf"
+            saved.write_bytes(article_bytes(records[0]["doi"]))
             (complete / "manifest.json").write_text(json.dumps([
-                {**records[0], "status": "success", "verified_match": True},
+                {**records[0], "status": "success", "verified_match": True, "pdf_path": str(saved)},
                 {**records[1], "status": "failed", "reason": "navigation_error"},
                 {**records[2], "status": "failed", "reason": "sso_required"},
             ]))

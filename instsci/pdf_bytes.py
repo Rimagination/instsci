@@ -23,6 +23,11 @@ def is_plausible_pdf_bytes(body: Any, *, min_bytes: int = MIN_PDF_BYTES) -> bool
     return eof >= max(0, len(data) - 8192)
 
 
+def has_pdf_envelope(body: Any) -> bool:
+    """Require the trailer for delivery. PDF parsers may silently repair a partial response."""
+    return is_plausible_pdf_bytes(body, min_bytes=0) and b"%%EOF" in body[-8192:]
+
+
 def describe_non_pdf_bytes(body: Any, *, min_bytes: int = MIN_PDF_BYTES) -> str:
     """Return a short reason for rejecting a non-PDF payload."""
     if not isinstance(body, (bytes, bytearray)):

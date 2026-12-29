@@ -84,7 +84,7 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         matrix = load_publisher_browser_verification_matrix()
 
         self.assertEqual(set(matrix["publishers"]), set(list_publisher_profiles()))
-        self.assertEqual(matrix["verdict_source"], "InstSci built-in CloakBrowser workflow")
+        self.assertEqual(matrix["verdict_source"], "InstSci built-in visible browser workflow")
         self.assertIn("not HTTP preflight", matrix["scope"])
         self.assertEqual(matrix["summary"]["total_count"], len(list_publisher_profiles()))
         self.assertEqual(matrix["summary"]["pending_count"], len(matrix["summary"]["pending_publishers"]))
@@ -114,7 +114,8 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         self.assertEqual(policy["default_mode"], "auto")
         self.assertNotEqual(policy["default_identity"], "webvpn")
         self.assertEqual(policy["preferred_off_campus_access"], "shibboleth_or_openathens")
-        self.assertTrue(policy["subscription_institution"]["required_for_closed_access"])
+        self.assertFalse(policy["subscription_institution"]["required_for_closed_access"])
+        self.assertTrue(policy["subscription_institution"]["required_for_sso"])
         self.assertEqual(policy["subscription_institution"]["hardcoded_default"], "")
         self.assertEqual(
             policy["subscription_institution"]["resolution_order"][:4],
@@ -125,7 +126,7 @@ class PublisherAccessCatalogTests(unittest.TestCase):
                 "config.institution_name_zh",
             ],
         )
-        self.assertEqual(policy["final_pdf_verdict_requires"], "visible_cloakbrowser")
+        self.assertEqual(policy["final_pdf_verdict_requires"], "visible_browser")
         self.assertIn("publisher_broker", policy["identity_order"])
         self.assertIn("webvpn_broker", policy["identity_order"])
         self.assertLess(
@@ -173,10 +174,10 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("Default mode: auto", result.output)
         self.assertIn("Default identity: publisher_broker", result.output)
-        self.assertIn("Subscription institution: required", result.output)
+        self.assertIn("Subscription institution: optional for campus access", result.output)
         self.assertIn("Preferred off-campus access: shibboleth_or_openathens", result.output)
         self.assertIn("WebVPN is optional", result.output)
-        self.assertIn("visible_cloakbrowser", result.output)
+        self.assertIn("visible_browser", result.output)
 
     def test_verify_publisher_access_builds_pdf_candidates_from_catalog(self):
         from instsci.publisher_access import verify_publisher_access

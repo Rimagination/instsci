@@ -16,6 +16,7 @@ class Config:
 
     school: str = ""  # School name (use 'instsci schools' to list, or configure via MCP)
     webvpn_base_url: str = ""  # Legacy storage name for the campus access URL
+    library_resolver: str = ""  # Optional HTTPS OpenURL base URL
     ezproxy_base_url: str = ""  # EZproxy URL prefix (e.g. http://eproxy.lib.hku.hk/login?url=)
     proxy_url: str = ""  # Legacy storage name for local SOCKS5 connector URL.
     email: str = ""  # Set via 'instsci config-cmd --email your@email.com'
@@ -25,6 +26,16 @@ class Config:
     cache_dir: str = ""
     cookie_path: str = ""
     chrome_profile_dir: str = ""
+    browser_backend: str = "auto"  # automatic selection, or a pinned browser backend
+    publisher_network: str = "auto"  # auto / direct / system, only for publisher downloads
+    browser_headless: bool = False  # institutional SSO needs a visible window
+    browser_humanize: bool = True  # CloakBrowser-only; ignored by the other backends
+    browser_executable: str = ""  # optional Chrome/Chromium path for patchright
+    ego_lite_cdp_url: str = ""  # e.g. http://127.0.0.1:9351
+    ego_lite_executable: str = ""  # optional EGO Lite desktop executable
+    ego_lite_auto_launch: bool = False
+    ego_lite_user_data_dir: str = ""
+    ego_lite_launch_timeout: float = 20.0
     carsi_enabled: bool = False  # Enable CARSI/Shibboleth federated auth
     carsi_idp_name: str = ""  # University name for CARSI WAYF (e.g. "中国海洋大学")
     institution_name_zh: str = ""  # User's subscription institution name in Chinese/local form

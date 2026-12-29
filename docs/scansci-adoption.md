@@ -1,5 +1,7 @@
 # 从 ScanSci PDF 借鉴的改进
 
+本文保留当时的对照与验证记录。现行的混合清单、文件核验、ScanSci 队列和 EasyZot 适配见[批量下载与交接](reading-lists.md)。
+
 ## 2026-12-29 出版社与学校配置
 
 本轮对照 ScanSci PDF [1.21.0 的发布代码](https://github.com/Rimagination/scansci-pdf/tree/11098f3) 和 [main 快照](https://github.com/Rimagination/scansci-pdf/tree/4d7bf49)。参考其[按出版社统一会话名称的改动](https://github.com/Rimagination/scansci-pdf/pull/104)，InstSci 让离线队列、CLI、MCP、任务恢复与浏览器会话使用同一份别名映射。用 `tandf`、`Taylor & Francis` 或对应 DOI 发起任务，都指向 `tandfonline`。
