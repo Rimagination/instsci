@@ -1638,7 +1638,7 @@ def cache(
 def schools(
     query: str = typer.Argument("", help="Search query (name, province, or host). Omit to list all."),
 ):
-    """List or search supported universities."""
+    """Search built-in schools and local entries from ~/.instsci/schools.json."""
     if query:
         results = search_schools(query)
     else:
@@ -1659,12 +1659,7 @@ def schools(
     from .schools import WEBVPN_DEFAULT_KEY
     for i, s in enumerate(results, 1):
         has_custom = "Y" if s.key != WEBVPN_DEFAULT_KEY else ""
-        type_label = {
-            "webvpn": "CampusPortal",
-            "easyconnect": "CampusConnector",
-            "atrust": "CampusConnector",
-            "ezproxy": "LibraryPortal",
-        }.get(s.school_type, s.school_type)
+        type_label = _school_type_label(s.school_type)
         table.add_row(str(i), s.province, s.name, type_label, s.host, has_custom)
 
     console.print(table)
@@ -1717,9 +1712,10 @@ def config_cmd(
             changed = True
             type_label = _school_type_label(entry.school_type)
             console.print(f"[green]School set to: {entry.name} ({type_label}, {entry.host})[/green]")
-            if entry.school_type == "easyconnect":
-                console.print("[yellow]This school uses a local campus connector. Please:[/yellow]")
-                console.print("  1. Connect via zju-connect: [cyan]zju-connect -server {0}[/cyan]".format(entry.host))
+            if entry.school_type in {"easyconnect", "atrust"}:
+                client = "aTrust" if entry.school_type == "atrust" else "EasyConnect"
+                console.print("[yellow]This school uses a local campus connector.[/yellow]")
+                console.print(f"  1. Sign in with {client} at {entry.gateway or entry.host}.")
                 console.print("  2. Set connector: [cyan]instsci config-cmd --connector-url socks5://127.0.0.1:1080[/cyan]")
         except ValueError as e:
             console.print(f"[red]{e}[/red]")

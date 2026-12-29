@@ -60,6 +60,23 @@ instsci jobs tail JOB_ID
 instsci jobs resume JOB_ID
 ```
 
+## 添加或更新学校入口
+
+先用 `instsci schools SISU` 这样的命令搜索内置入口。上海外国语大学也可用英文全名或 `SISU` 选择。找不到学校或学校更换入口时，在用户目录创建 `~/.instsci/schools.json`（Windows 为 `%USERPROFILE%\.instsci\schools.json`）。升级 InstSci 会保留该文件。
+
+```json
+{
+  "自定义": {
+    "示例大学": {"host": "vpn.example.edu", "type": "atrust", "gateway": "connect.example.edu"},
+    "示例图书馆": {"host": "https://proxy.example.edu/login?url=", "type": "ezproxy"}
+  }
+}
+```
+
+把示例替换为学校公布的入口，再运行 `instsci schools 示例大学` 检查，并用 `instsci config-cmd --school "示例大学"` 选用。修改已选学校的地址后，请重新选用以更新已保存的配置。EasyConnect 和 aTrust 仍需先登录本地客户端。
+
+按地区分组，学校同名时整条本地记录优先。删除本地记录即可恢复内置条目。`type` 可选 `webvpn`（默认）、`easyconnect`、`atrust`、`ezproxy`。可用 `aliases` 字符串数组填写别名。仅在学校提供专用参数时填写 `crypto_key` 和 `crypto_iv`，请勿提交本地配置或在其中保存登录密码。
+
 ## 文献清单与离线队列
 
 `batch`、`papers` 和 `publisher-batch` 共用 TXT/CSV/TSV 输入解析：支持 DOI、doi.org 链接和含一个 DOI 的引文行，按 DOI 去重。CSV/TSV 可用 `doi,title,published,url` 表头；`identifier`、`year`、`标题`、`题名`、`年份` 也可识别。表格中的标题会传递给浏览器下载流程。

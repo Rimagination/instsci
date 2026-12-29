@@ -58,6 +58,23 @@ instsci jobs tail JOB_ID
 instsci jobs resume JOB_ID
 ```
 
+## Add or update a school
+
+Search the built-in list with `instsci schools SISU`. Shanghai International Studies University also accepts its English or Chinese name. For new or changed entries, create `~/.instsci/schools.json` (`%USERPROFILE%\.instsci\schools.json` on Windows). It survives package upgrades.
+
+```json
+{
+  "Local": {
+    "Example University": {"host": "vpn.example.edu", "type": "atrust", "gateway": "connect.example.edu"},
+    "Example Library": {"host": "https://proxy.example.edu/login?url=", "type": "ezproxy"}
+  }
+}
+```
+
+Replace the examples with the official addresses. Check the result with `instsci schools "Example University"`, then run `instsci config-cmd --school "Example University"`. Repeat the selection after editing an active address to update your saved settings. EasyConnect and aTrust require a local client login.
+
+Group entries by region. Each local record replaces the entire built-in entry of the same name. Removing it restores the built-in entry. Supported types are `webvpn` (default), `easyconnect`, `atrust` and `ezproxy`. Optional fields include an `aliases` array of names and school-provided `crypto_key` and `crypto_iv`. Keep this file private and leave out login passwords.
+
 ## Lists And Offline Queues
 
 `batch`, `papers`, and `publisher-batch` accept UTF-8 TXT/CSV/TSV inputs, normalize DOI links, and deduplicate DOIs. Tables support `doi,title,published,url` columns, with `identifier` and `year` aliases. Titles are passed to the browser workflow.

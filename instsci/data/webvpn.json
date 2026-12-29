@@ -447,6 +447,10 @@
     }
   },
   "上海": {
+    "上海外国语大学": {
+      "host": "webvpn.shisu.edu.cn",
+      "aliases": ["Shanghai International Studies University", "SISU"]
+    },
     "上海第二工业大学": {
       "host": "vpn.sspu.edu.cn",
       "type": "easyconnect"
