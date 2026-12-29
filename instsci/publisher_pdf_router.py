@@ -10,7 +10,7 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Sequence
-from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
@@ -196,6 +196,14 @@ def is_supplementary_url(profile: PublisherProfile, url: str) -> bool:
 
 
 def belongs_to_current_article(profile: PublisherProfile, url: str, *, doi: str, source_url: str = "") -> bool:
+    if profile.name.lower() == "wiley" and doi:
+        parsed = urlparse(urljoin(source_url, url))
+        host = parsed.hostname or ""
+        path = unquote(parsed.path).lower().rstrip("/")
+        return (
+            (host == "wiley.com" or host.endswith(".wiley.com"))
+            and path in {f"/doi/{kind}/{doi.lower()}" for kind in ("full", "pdf", "epdf", "pdfdirect")}
+        )
     if profile.name.lower() == "aps":
         lower = url.lower()
         host = (urlparse(url).hostname or "").lower()

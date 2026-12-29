@@ -1,23 +1,25 @@
 """Long-lived publisher browser session broker.
 
-The broker keeps one browser context alive per publisher/profile and
+The broker keeps one browser context alive per compatible profile and
 accepts DOI batch jobs through a small file queue. It intentionally stores no
 cookie values in the broker state.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
+from .artifacts import write_json
 from .config import DEFAULT_BASE_DIR
 
 
@@ -33,6 +35,69 @@ class BrokerState:
     started_at: str
     ttl_seconds: int
     heartbeat_at: str = ""
+    backend: str = ""
+    scope: str = ""
+    verified_publishers: list[str] = field(default_factory=list)
+    network: str = ""
+    protocol: int = 2
+
+
+def session_scope(config: Any, institution: str, backend: str) -> str:
+    """Match browser settings and institution without recording credentials or CDP URLs."""
+    settings = [
+        backend, os.path.normcase(str(Path(config.chrome_profile_dir).expanduser().resolve())),
+        institution.casefold().strip(),
+        getattr(config, "publisher_network", "auto"),
+        config.browser_executable if backend == "patchright" else "",
+    ]
+    if backend == "ego-lite":
+        from .browser_backend import ego_profile
+        settings.extend([config.ego_lite_cdp_url.rstrip("/"), str(ego_profile(config)), config.ego_lite_executable])
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
+
+def select_broker(publisher: str, config: Any, institution: str) -> str:
+    """Reuse an authorized session only within the selected browser."""
+    from .browser_backend import profile_for_backend, resolve_backend
+
+    preferred = resolve_backend(config)
+    profile = profile_for_backend(config, preferred)
+    conflict = ""
+    candidates = []
+    occupied = set()
+    for path in BROKER_ROOT.glob("*/state.json"):
+        owner = path.parent.name
+        state = load_broker_state(owner)
+        if not state or not _broker_alive(state):
+            continue
+        occupied.add(owner)
+        backend = state.get("backend") or "patchright"
+        if backend != preferred:
+            continue
+        stored = state.get("profile_dir") or ""
+        # Older EGO brokers recorded the Chrome profile base instead.
+        same_profile = stored and any(
+            Path(stored).expanduser().resolve() == Path(path).expanduser().resolve()
+            for path in (profile, config.chrome_profile_dir) if path
+        )
+        # Older brokers did not record the identity. A matching PID or directory
+        # alone cannot establish which institution authorized that browser.
+        if broker_stop_path(owner).exists() or state.get("scope") != session_scope(config, institution, backend):
+            if same_profile or (backend == "ego-lite" and not profile):
+                conflict = owner
+            continue
+        verified = publisher in state.get("verified_publishers", [])
+        candidates.append((0 if verified else 1, owner))
+    if candidates:
+        return min(candidates)[1]
+    if conflict:
+        raise ValueError(
+            f"Browser session '{conflict}' uses this profile with a different or unknown identity or settings. "
+            "Choose a separate profile or stop that session first."
+        )
+    if publisher not in occupied:
+        return publisher
+    return f"{publisher}--{preferred}-{session_scope(config, institution, preferred)[:12]}"
 
 
 def broker_key(publisher: str) -> str:
@@ -64,7 +129,7 @@ def load_broker_state(publisher: str) -> dict[str, Any] | None:
 def write_broker_state(state: BrokerState) -> None:
     path = broker_state_path(state.publisher)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(state), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(path, asdict(state))
 
 
 def pid_is_running(pid: int) -> bool:
@@ -110,11 +175,21 @@ def _pid_is_running_windows(pid: int) -> bool:
         return False
 
 
+def _broker_alive(state: dict[str, Any]) -> bool:
+    # The OS can recycle a PID after the browser worker has exited.
+    try:
+        started = datetime.fromisoformat(state["started_at"])
+        age = (datetime.now(started.tzinfo) - started).total_seconds()
+        return 0 <= age < int(state["ttl_seconds"]) and pid_is_running(int(state["pid"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def broker_is_running(publisher: str) -> bool:
     state = load_broker_state(publisher)
     if not state:
         return False
-    return pid_is_running(int(state.get("pid") or 0))
+    return not broker_stop_path(publisher).exists() and _broker_alive(state)
 
 
 def start_broker_process(
@@ -125,6 +200,7 @@ def start_broker_process(
     ttl_seconds: int,
     cwd: str | Path,
     browser_backend: str = "",
+    publisher_network: str = "auto",
     browser_headless: bool = False,
     ego_lite_cdp_url: str = "",
     ego_lite_executable: str = "",
@@ -150,6 +226,7 @@ def start_broker_process(
     ]
     if browser_backend:
         args += ["--browser-backend", browser_backend]
+    args += ["--network", publisher_network]
     if browser_headless:
         args.append("--browser-headless")
     if ego_lite_cdp_url:
@@ -168,7 +245,7 @@ def start_broker_process(
 def submit_broker_job(
     *,
     publisher: str,
-    records: list[dict[str, str]],
+    records: list[dict[str, Any]],
     output_dir: str,
     institution: str,
     login_timeout: int,
@@ -185,8 +262,13 @@ def submit_broker_job(
     target_verified: int | None = None,
     attempt_cache: str = "",
     skip_attempted: bool = False,
+    target_publisher: str = "",
+    routes: dict[str, str] | None = None,
+    tracking: dict | None = None,
+    on_submitted: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     queued = enqueue_broker_job(
+        target_publisher=target_publisher, routes=routes, tracking=tracking,
         publisher=publisher,
         records=records,
         output_dir=output_dir,
@@ -205,6 +287,8 @@ def submit_broker_job(
         attempt_cache=attempt_cache,
         skip_attempted=skip_attempted,
     )
+    if on_submitted and queued.get("job"):
+        on_submitted(queued["job"])
     return wait_for_broker_job(
         publisher=publisher,
         job_id=str(queued["id"]),
@@ -216,7 +300,7 @@ def submit_broker_job(
 def enqueue_broker_job(
     *,
     publisher: str,
-    records: list[dict[str, str]],
+    records: list[dict[str, Any]],
     output_dir: str,
     institution: str,
     login_timeout: int,
@@ -232,12 +316,19 @@ def enqueue_broker_job(
     target_verified: int | None = None,
     attempt_cache: str = "",
     skip_attempted: bool = False,
+    target_publisher: str = "",
     job_id: str | None = None,
+    routes: dict[str, str] | None = None,
+    all_records: list[dict] | None = None,
+    resume_from: str = "",
+    tracking: dict | None = None,
 ) -> dict[str, Any]:
     """Write a broker queue job without waiting for completion."""
     state = load_broker_state(publisher)
     if not state:
         raise RuntimeError(f"No broker state for {publisher}")
+    if (target_publisher == "auto" or resume_from) and state.get("protocol", 1) < 2:
+        raise RuntimeError(f"Broker {publisher} predates mixed and resumed jobs. Restart it after active work finishes.")
     queue_dir = Path(str(state["queue_dir"]))
     queue_dir.mkdir(parents=True, exist_ok=True)
     job_id = job_id or uuid4().hex
@@ -245,9 +336,13 @@ def enqueue_broker_job(
     done_path = queue_dir / f"{job_id}.done.json"
     job = {
         "id": job_id,
-        "publisher": publisher,
+        "publisher": target_publisher or publisher,
+        "scope": state.get("scope", ""),
+        "routes": routes or {},
+        "all_records": all_records or [],
+        "resume_from": str(Path(resume_from).resolve()) if resume_from else "",
         "records": records,
-        "output_dir": output_dir,
+        "output_dir": str(Path(output_dir).resolve()),
         "institution": institution,
         "institution_aliases": list(institution_aliases or []),
         "login_timeout": login_timeout,
@@ -260,12 +355,11 @@ def enqueue_broker_job(
         "supplementary_fast": bool(supplementary_fast),
         "retry_failed": bool(retry_failed),
         "target_verified": int(target_verified or 0),
-        "attempt_cache": str(attempt_cache or ""),
+        "attempt_cache": str(Path(attempt_cache).resolve()) if attempt_cache else "",
         "skip_attempted": bool(skip_attempted),
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
-    job_path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {
+    queued = {
         "id": job_id,
         "publisher": publisher,
         "job_path": str(job_path),
@@ -273,6 +367,18 @@ def enqueue_broker_job(
         "queue_dir": str(queue_dir),
         "created_at": job["created_at"],
     }
+    if tracking is not None:
+        from .job_store import create_job
+        metadata = {k: value for k, value in job.items()
+                    if k not in {"id", "created_at", "all_records", "scope"}}
+        metadata["records"] = all_records or records
+        queued["job"] = create_job(
+            **metadata, **tracking, broker_publisher=publisher, broker_job=queued,
+            browser_backend=state.get("backend") or "patchright",
+        )
+        job["parent_job_id"] = tracking.get("parent_job_id", "")
+    write_json(job_path, job)
+    return queued
 
 
 def wait_for_broker_job(
@@ -283,11 +389,23 @@ def wait_for_broker_job(
     timeout_seconds: int,
 ) -> dict[str, Any]:
     """Wait for a queued broker job to finish and return its summary."""
-    deadline = time.time() + max(1, timeout_seconds)
-    while time.time() < deadline:
-        if done_path.exists():
+    from .job_control import control_dir
+
+    pause = control_dir(done_path.with_name(job_id + ".json")) / "pause"
+    remaining = float(max(1, timeout_seconds))
+    while True:
+        if done_path.is_file():
             return json.loads(done_path.read_text(encoding="utf-8"))
         if not broker_is_running(publisher):
+            # A broker can atomically publish a final receipt just before exit.
+            if done_path.is_file():
+                continue
             raise RuntimeError(f"Broker for {publisher} stopped before job completed")
-        time.sleep(2)
+        if remaining <= 0:
+            break
+        paused = pause.is_file()
+        started = time.monotonic()
+        time.sleep(min(2.0, remaining))
+        if not paused:
+            remaining -= time.monotonic() - started
     raise TimeoutError(f"Broker job timed out after {timeout_seconds}s: {job_id}")

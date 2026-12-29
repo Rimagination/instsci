@@ -3,13 +3,13 @@
 The institutional workflow needs a visible Playwright-compatible browser. This
 module keeps the rest of InstSci independent of which engine provides it:
 
-- ``patchright`` (default): Apache-2.0 Playwright fork with a patched driver;
+- ``auto`` (default): start EGO Lite if installed, otherwise use Chrome.
+- ``patchright``: Apache-2.0 Playwright fork with a patched driver;
   drives the local Chrome or its bundled Chromium.
 - ``cloakbrowser``: optional stealth Chromium backend (``[cloakbrowser]`` extra).
 - ``camoufox``: optional anti-detect Firefox backend (``[camoufox]`` extra).
-- ``ego-lite``: attach to a running Citro Labs ego lite desktop browser over
-  Chromium's remote debugging port. ego lite has no Python package; this
-  backend only connects over CDP and never owns/kills the user's browser.
+- ``ego-lite``: use an isolated EGO Lite process or a user-specified CDP
+  endpoint. Never close an attached browser.
 
 All backends expose the same sync API surface used by InstSci:
 ``launch()`` returns a Playwright ``Browser`` and
@@ -22,6 +22,7 @@ import logging
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import time
 from importlib.metadata import version as _dist_version
@@ -40,10 +41,10 @@ BACKENDS = (
     BACKEND_CAMOUFOX,
     BACKEND_EGO_LITE,
 )
-DEFAULT_BACKEND = BACKEND_PATCHRIGHT
+DEFAULT_BACKEND = "auto"
+EGO_DOWNLOAD_URL = "https://lite.ego.app/"
 
 CLOAKBROWSER_REQUIRED_MIN = (0, 5, 9)
-EGO_LITE_DEFAULT_PORTS = (9351, 9222)
 
 _DESKTOP_UA_TEMPLATE = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -72,7 +73,27 @@ def _get(config: Any, key: str, default: Any = None) -> Any:
 
 
 def _backend_name(config: Any) -> str:
-    return str(_get(config, "browser_backend", DEFAULT_BACKEND) or DEFAULT_BACKEND).strip().lower()
+    name = str(_get(config, "browser_backend", DEFAULT_BACKEND) or DEFAULT_BACKEND).strip().lower()
+    return BACKEND_PATCHRIGHT if name == "chrome" else name
+
+
+def publisher_network(config: Any) -> str:
+    value = str(_get(config, "publisher_network", "auto") or "auto").lower().strip()
+    if value not in {"auto", "direct", "system"}:
+        raise ValueError("Publisher network must be auto, direct or system.")
+    return value
+
+
+def publisher_launch_args(config: Any) -> list[str]:
+    """Keep campus routing local to a browser started for publisher work."""
+    mode = publisher_network(config)
+    if mode == "system":
+        return []
+    if resolve_backend(config) == BACKEND_CAMOUFOX:
+        if mode == "direct":
+            raise BrowserBackendUnavailable("Direct publisher networking requires a managed Chromium browser.")
+        return []
+    return ["--no-proxy-server"]
 
 
 def _headless(config: Any, headless: bool | None) -> bool:
@@ -94,18 +115,11 @@ def _package_available(module: str) -> bool:
 
 
 def ego_lite_cdp_url(config: Any = None) -> str:
-    """Return the configured or auto-probed ego lite CDP URL, or ""."""
+    """Return only explicitly configured endpoints, never unrelated browsers."""
     configured = str(_get(config, "ego_lite_cdp_url", "") or "").strip()
-    if configured:
-        if not configured.startswith(("http://", "https://")):
-            configured = "http://" + configured
-        return configured.rstrip("/")
-
-    for port in EGO_LITE_DEFAULT_PORTS:
-        url = f"http://127.0.0.1:{port}"
-        if _probe_cdp(url):
-            return url
-    return ""
+    if configured and not configured.startswith(("http://", "https://")):
+        configured = "http://" + configured
+    return configured.rstrip("/")
 
 
 def _probe_cdp(url: str, timeout: float = 1.5) -> bool:
@@ -124,16 +138,65 @@ def _ego_lite_executable(config: Any = None) -> str:
     configured = str(_get(config, "ego_lite_executable", "") or "").strip()
     if configured:
         return configured
-    for name in ("ego-browser", "ego", "ego lite", "ego-lite"):
+    candidates = []
+    if platform.system() == "Windows":
+        for var in ("ProgramFiles", "LOCALAPPDATA", "ProgramFiles(x86)"):
+            if os.getenv(var):
+                candidates.append(Path(os.environ[var]) / "Citro Labs/ego lite/Application/ego.exe")
+    elif platform.system() == "Darwin":
+        import plistlib
+
+        for base in (Path("/Applications"), Path.home() / "Applications"):
+            bundle = base / "ego lite.app/Contents"
+            try:
+                with (bundle / "Info.plist").open("rb") as f:
+                    binary = plistlib.load(f).get("CFBundleExecutable")
+                if isinstance(binary, str) and binary and Path(binary).name == binary:
+                    candidates.append(bundle / "MacOS" / binary)
+            except (OSError, plistlib.InvalidFileException):
+                pass
+            candidates.append(bundle / "MacOS/ego lite")
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    # The ego-browser CLI is not the desktop Chromium executable.
+    for name in ("ego-lite", "ego lite"):
         found = shutil.which(name)
         if found:
             return found
     return ""
 
 
+def managed_ego(config: Any) -> bool:
+    return not str(_get(config, "ego_lite_cdp_url", "") or "").strip()
+
+
+def ego_profile(config: Any, profile_dir: str | None = None) -> Path:
+    configured = _get(config, "ego_lite_user_data_dir", "")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    base = Path(profile_dir or _get(config, "chrome_profile_dir", "") or
+                (Path.home() / ".instsci/chrome-profile")).expanduser().resolve()
+    if base == (Path.home() / ".instsci/chrome-profile").resolve():
+        # Keep the original InstSci EGO profile across upgrades and restarts.
+        return base.with_name("ego-lite-profile")
+    return base.with_name(base.name + "-ego-lite")
+
+
+def profile_for_backend(config: Any, backend: str) -> str:
+    """Show the directory actually owned by this backend, if known."""
+    if backend == BACKEND_EGO_LITE:
+        return str(ego_profile(config)) if managed_ego(config) else ""
+    return str(_get(config, "chrome_profile_dir", ""))
+
+
 def is_available(name: str | None = None, config: Any = None) -> bool:
     """Whether a backend can be used on this machine."""
     name = (name or _backend_name(config)).strip().lower()
+    if name == "auto":
+        return is_available(resolve_backend(config), config)
+    if name == "chrome":
+        name = BACKEND_PATCHRIGHT
     if name == BACKEND_PATCHRIGHT:
         return _package_available("patchright")
     if name == BACKEND_CLOAKBROWSER:
@@ -141,56 +204,31 @@ def is_available(name: str | None = None, config: Any = None) -> bool:
     if name == BACKEND_CAMOUFOX:
         return _package_available("camoufox")
     if name == BACKEND_EGO_LITE:
-        if platform.system() == "Linux":
+        if platform.system() not in ("Windows", "Darwin"):
             return False
         configured = str(_get(config, "ego_lite_cdp_url", "") or "").strip()
         if configured:
+            if _backend_name(config) == "auto" and publisher_network(config) == "direct":
+                return False
             if not configured.startswith(("http://", "https://")):
                 configured = "http://" + configured
             return _probe_cdp(configured.rstrip("/"))
-        if ego_lite_cdp_url(config):
-            return True
         exe = _ego_lite_executable(config)
-        return bool(exe and (Path(exe).exists() or shutil.which(exe)))
+        return bool(exe and (Path(exe).is_file() or shutil.which(exe)))
     return False
 
 
 def resolve_backend(config: Any = None) -> str:
-    """Resolve the effective backend.
-
-    ego-lite is explicit-only: if selected and unavailable, fail at launch with
-    setup instructions instead of silently driving a different engine. The
-    other backends keep the patchright -> cloakbrowser -> camoufox fallback.
-    """
+    """Honor a pinned browser. Automatic mode prefers EGO Lite, then Chrome."""
     requested = _backend_name(config)
-    if requested not in BACKENDS:
+    if requested in BACKENDS:
+        return requested
+    if requested != DEFAULT_BACKEND:
         logger.warning("browser_backend: unknown backend %r, using %s", requested, DEFAULT_BACKEND)
-        requested = DEFAULT_BACKEND
-    if requested == BACKEND_EGO_LITE:
-        return BACKEND_EGO_LITE
-    if requested == BACKEND_PATCHRIGHT and not is_available(BACKEND_PATCHRIGHT):
-        logger.warning(
-            "browser_backend: patchright not installed, falling back to cloakbrowser. "
-            "Run: pip install patchright"
-        )
-        requested = BACKEND_CLOAKBROWSER
-    if requested == BACKEND_CLOAKBROWSER and not is_available(BACKEND_CLOAKBROWSER):
-        logger.warning(
-            "browser_backend: cloakbrowser not installed, falling back to camoufox. "
-            "Run: pip install 'instsci[cloakbrowser]'"
-        )
-        requested = BACKEND_CAMOUFOX
-    if requested == BACKEND_CAMOUFOX and not is_available(BACKEND_CAMOUFOX):
-        logger.warning(
-            "browser_backend: camoufox not installed, falling back to patchright. "
-            "Run: pip install 'instsci[camoufox]'"
-        )
-        requested = (
-            BACKEND_CLOAKBROWSER
-            if is_available(BACKEND_CLOAKBROWSER)
-            else BACKEND_PATCHRIGHT
-        )
-    return requested
+    for backend in (BACKEND_EGO_LITE, BACKEND_PATCHRIGHT, BACKEND_CLOAKBROWSER, BACKEND_CAMOUFOX):
+        if is_available(backend, config):
+            return backend
+    return BACKEND_PATCHRIGHT
 
 
 # ---------------------------------------------------------------------------
@@ -487,14 +525,34 @@ def _launch_camoufox_persistent(
 
 
 # ---------------------------------------------------------------------------
-# ego lite (CDP attach)
+# EGO Lite
 # ---------------------------------------------------------------------------
+
+def _prepare_ego_profile(profile: Path, *, managed: bool) -> None:
+    """Initialize only InstSci's dedicated browser, without replacing user settings."""
+    profile.mkdir(parents=True, exist_ok=True)
+    if not managed:
+        return
+    # EGO Lite has a separate desktop onboarding flow. --no-first-run alone
+    # only controls the Chromium first-run UI. Existing files always win.
+    for name, initial in (
+        ("ego_config.json", '{"not_first_run":true}'),
+        ("Local State", '{"ego":{"welcome_page_shown":true}}'),
+    ):
+        try:
+            with (profile / name).open("x", encoding="utf-8") as f:
+                f.write(initial)
+        except FileExistsError:
+            pass
+
 
 def _ego_lite_start(
     config: Any,
     *,
     headless: bool,
     launch_if_needed: bool,
+    direct: bool = False,
+    profile_dir: str | None = None,
 ) -> tuple[Any, Any, subprocess.Popen[Any] | None, str]:
     """Connect to ego lite over CDP.
 
@@ -505,34 +563,55 @@ def _ego_lite_start(
     """
     if platform.system() == "Linux":
         raise BrowserBackendUnavailable(
-            "ego-lite does not ship a Linux build. Use patchright or connect to "
-            "a remote ego-lite instance from macOS/Windows."
+            "EGO Lite requires Windows or macOS. Use --browser-backend chrome on Linux."
         )
 
-    url = ego_lite_cdp_url(config)
+    managed = managed_ego(config)
+    url = "" if managed else ego_lite_cdp_url(config)
     process: subprocess.Popen[Any] | None = None
+    port = 0
 
-    if not url and launch_if_needed:
+    # An explicit loopback endpoint can also designate the port of a new
+    # dedicated instance. Never replace or relaunch a remote CDP browser.
+    if url and launch_if_needed and _get(config, "ego_lite_cdp_url", ""):
+        from urllib.parse import urlparse
+
+        endpoint = urlparse(url)
+        if (endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1"}
+                and endpoint.port and not endpoint.path and not _probe_cdp(url)):
+            port = endpoint.port
+            url = ""
+    if url and direct and publisher_network(config) == "direct":
+        raise BrowserBackendUnavailable(
+            "Cannot change the network of an existing EGO Lite session. Use a dedicated "
+            "auto-launch profile and unused loopback port, or choose --network system."
+        )
+
+    if not url and (launch_if_needed or managed):
         executable = _ego_lite_executable(config)
         if not executable:
             raise BrowserBackendUnavailable(
-                "ego-lite is not running and no executable is configured. "
-                "Start ego lite with --remote-debugging-port=9351 (or enable the "
-                "CDP port in its settings), or set ego_lite_executable."
+                f"Install EGO Lite from {EGO_DOWNLOAD_URL} or set ego_lite_executable."
             )
-        port = EGO_LITE_DEFAULT_PORTS[0]
-        configured = str(_get(config, "ego_lite_cdp_url", "") or "").strip()
-        if configured.rstrip("/").rsplit("/", 1)[-1].isdigit():
-            port = int(configured.rstrip("/").rsplit("/", 1)[-1])
-        profile = str(
-            _get(config, "ego_lite_user_data_dir", "")
-            or (Path.home() / ".instsci" / "ego-lite-profile")
-        )
-        Path(profile).mkdir(parents=True, exist_ok=True)
-        command = [executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}"]
+        if managed:
+            # Do not attach to another program listening on a common CDP port.
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+        profile = ego_profile(config, profile_dir)
+        dedicated = managed and not _get(config, "ego_lite_user_data_dir", "")
+        _prepare_ego_profile(profile, managed=dedicated)
+        command = [
+            executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+            "--no-first-run", "--no-default-browser-check",
+        ]
+        if direct:
+            command.append("--no-proxy-server")
         if headless:
             command.append("--headless=new")
-        logger.info("browser_backend: starting ego lite: %s", " ".join(command))
+        if dedicated:
+            command.extend(["--disable-metrics", "about:blank"])
+        logger.info("browser_backend: starting ego lite on an isolated local endpoint")
         process = subprocess.Popen(
             command,
             stdout=subprocess.DEVNULL,
@@ -541,45 +620,55 @@ def _ego_lite_start(
         )
         deadline = time.time() + float(_get(config, "ego_lite_launch_timeout", 20.0) or 20.0)
         while time.time() < deadline:
-            if _probe_cdp(f"http://127.0.0.1:{port}"):
-                url = f"http://127.0.0.1:{port}"
-                break
             if process.poll() is not None:
                 raise BrowserLaunchError(
                     f"ego lite exited during startup (code {process.returncode})."
                 )
+            if _probe_cdp(f"http://127.0.0.1:{port}", timeout=0.5):
+                url = f"http://127.0.0.1:{port}"
+                break
             time.sleep(0.5)
 
     if not url:
+        if process is not None:
+            process.terminate()
         raise BrowserBackendUnavailable(
             "ego-lite is not reachable over CDP. Start ego lite with "
             "--remote-debugging-port=9351 (or enable the CDP port in Settings), "
             "then set ego_lite_cdp_url / --ego-lite-cdp-url."
         )
 
+    pw = None
     try:
         try:
             from patchright.sync_api import sync_playwright
         except ImportError:
             from playwright.sync_api import sync_playwright
         pw = sync_playwright().start()
-        browser = pw.chromium.connect_over_cdp(url)
+        browser = pw.chromium.connect_over_cdp(url, timeout=15_000)
     except Exception as exc:
-        if process is not None:
-            process.terminate()
-        raise BrowserLaunchError(f"could not connect to ego lite at {url}: {exc}") from exc
+        _release_ego_lite(pw, process)
+        raise BrowserLaunchError("Could not connect to the EGO Lite browser endpoint.") from exc
     return pw, browser, process, url
 
 
-def _release_ego_lite(pw: Any, process: subprocess.Popen[Any] | None) -> None:
-    """Stop the Playwright client without closing the user's ego lite app."""
-    try:
-        pw.stop()
-    except Exception:
-        pass
-    if process is not None:
+def _release_ego_lite(pw: Any, process: subprocess.Popen[Any] | None, browser: Any = None) -> None:
+    """Let our own browser flush its profile. Never close an attached browser."""
+    if process is not None and process.poll() is None:
         try:
+            if browser is not None:
+                browser.new_browser_cdp_session().send("Browser.close")
+        except Exception:
+            # The connection can close before the command returns.
+            pass
+        try:
+            process.wait(timeout=5 if browser is not None else 0)
+        except subprocess.TimeoutExpired:
             process.terminate()
+            process.wait(timeout=5)
+    if pw is not None:
+        try:
+            pw.stop()
         except Exception:
             pass
 
@@ -596,8 +685,7 @@ def _launch_ego_lite(
     )
 
     def _close_with_cleanup() -> None:
-        # Do not call browser.close(): over CDP that can close the user's app.
-        _release_ego_lite(pw, process)
+        _release_ego_lite(pw, process, browser)
 
     existing = list(getattr(browser, "contexts", []) or [])
     if existing:
@@ -615,10 +703,12 @@ def _launch_ego_lite_persistent(
     *,
     headless: bool,
     launch_if_needed: bool,
+    direct: bool = False,
+    profile_dir: str | None = None,
     **kwargs: Any,
 ) -> Any:
     pw, browser, process, url = _ego_lite_start(
-        config, headless=headless, launch_if_needed=launch_if_needed
+        config, headless=headless, launch_if_needed=launch_if_needed, direct=direct, profile_dir=profile_dir
     )
     existing = list(getattr(browser, "contexts", []) or [])
     if existing:
@@ -636,11 +726,11 @@ def _launch_ego_lite_persistent(
                 original_close()
             except Exception:
                 pass
-        # Reused contexts belong to the user; only disconnect the client.
-        _release_ego_lite(pw, process)
+        _release_ego_lite(pw, process, browser)
 
     context.close = _close_with_cleanup  # type: ignore[method-assign]
     context._instsci_ego_lite = {  # type: ignore[attr-defined]
+        "profile_dir": str(ego_profile(config, profile_dir)) if process is not None else "",
         "url": url,
         "process": process,
         "owned": owned,
@@ -672,9 +762,15 @@ def launch(
             "pip install 'instsci[cloakbrowser]' / 'instsci[camoufox]'."
         )
     if backend == BACKEND_EGO_LITE:
-        return _launch_ego_lite(
-            config, headless=headless, launch_if_needed=launch_if_needed, **kwargs
-        )
+        try:
+            return _launch_ego_lite(
+                config, headless=headless, launch_if_needed=launch_if_needed, **kwargs
+            )
+        except (BrowserBackendUnavailable, BrowserLaunchError, OSError):
+            if _backend_name(config) != "auto":
+                raise
+            logger.warning("EGO Lite could not start. Using Chrome.")
+            backend = BACKEND_PATCHRIGHT
     if backend == BACKEND_PATCHRIGHT:
         if humanize:
             logger.debug("browser_backend: humanize is CloakBrowser-only; ignored")
@@ -705,9 +801,16 @@ def launch_persistent_context(
             "pip install 'instsci[cloakbrowser]' / 'instsci[camoufox]'."
         )
     if backend == BACKEND_EGO_LITE:
-        return _launch_ego_lite_persistent(
-            config, headless=headless, launch_if_needed=launch_if_needed, **kwargs
-        )
+        try:
+            return _launch_ego_lite_persistent(
+                config, headless=headless, launch_if_needed=launch_if_needed,
+                direct="--no-proxy-server" in (args or []), profile_dir=user_data_dir, **kwargs
+            )
+        except (BrowserBackendUnavailable, BrowserLaunchError, OSError):
+            if _backend_name(config) != "auto":
+                raise
+            logger.warning("EGO Lite could not start. Using Chrome.")
+            backend = BACKEND_PATCHRIGHT
     if backend == BACKEND_PATCHRIGHT:
         if humanize:
             logger.debug("browser_backend: humanize is CloakBrowser-only; ignored")
@@ -727,16 +830,18 @@ def browser_info(config: Any = None) -> dict[str, Any]:
     """Diagnostic summary for CLI/MCP ``doctor`` output."""
     backend = resolve_backend(config)
     info: dict[str, Any] = {
+        "preference": _backend_name(config),
         "backend": backend,
         "available": is_available(backend, config),
         "platform": platform.system(),
     }
     if backend == BACKEND_EGO_LITE:
-        info["cdp_url"] = ego_lite_cdp_url(config)
+        info["connection"] = "managed" if managed_ego(config) else "attach"
+        if managed_ego(config):
+            info["profile_dir"] = str(ego_profile(config))
         info["executable"] = _ego_lite_executable(config)
         info["note"] = (
-            "ego-lite is a closed-source desktop browser; enable its remote "
-            "debugging port (default probe: 9351, 9222) before use"
+            "Automatic mode launches an isolated profile. Explicit attachment uses a configured CDP endpoint."
         )
     elif backend == BACKEND_CLOAKBROWSER:
         info["version"] = _cloakbrowser_dist_version()

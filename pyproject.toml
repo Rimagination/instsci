@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lists = ["openpyxl>=3.1.5", "defusedxml>=0.7.1", "bibtexparser>=1.4.1,<2"]
 cloakbrowser = ["cloakbrowser>=0.5.9,<0.7"]
 camoufox = ["camoufox[geoip]>=0.4.11"]
 
@@ -31,4 +32,4 @@ instsci-mcp = "instsci.mcp_server:main"
 include = ["instsci*"]
 
 [tool.setuptools.package-data]
-instsci = ["data/*.json"]
+instsci = ["data/*.json", "dashboard_assets/*"]

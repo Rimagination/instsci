@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
-import csv
 import hashlib
 import inspect
 import json
@@ -19,18 +18,24 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 import requests
 
+from . import cooldowns
+from .checkpoints import checkpoint, history, review_file, verified_artifact
+from .routing import profile_key
+from .job_control import JobControl
 from .config import Config
 from .desktop_alerts import show_desktop_alert
+from .document_identity import NON_ARTICLE_PDF_MARKERS, Identity, identify_document
+from .artifacts import atomic_write, write_json, write_manifest
 from .extractors import pdf_extractor
 from .institution_identity import (
     institution_aliases as build_institution_aliases,
     institution_result_selectors,
 )
-from .pdf_bytes import MIN_PDF_BYTES, is_plausible_pdf_bytes
+from .pdf_bytes import MIN_PDF_BYTES, has_pdf_envelope, is_plausible_pdf_bytes
 from .publisher_pdf_router import (
     belongs_to_current_article,
     build_pdf_candidates,
@@ -50,23 +55,6 @@ PDF_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 CARSI_PORTAL_LOGIN_URL = "https://ds.carsi.edu.cn/login/index.html"
 CHALLENGE_QUIET_WAIT_SEC = 30.0
 
-NON_ARTICLE_PDF_MARKERS = (
-    "plain language summary",
-    "p l a i n l a n g u a g e s u m m a r y",
-    "electronic supporting information",
-    "we are delighted to inform you that your manuscript",
-    "department of health and human services food and drug administration",
-    "new drug application",
-    # Publisher supplementary-material cover sheets must never verify as the
-    # article full text — Springer ESM literally opens with this line (#15)
-    "supplementary material for",
-    "supplementary materials for",
-    "supplementary information for",
-    "supplementary material:",
-    "moesm",
-    "mediaobjects",
-)
-
 RETRYABLE_REASONS = TRANSIENT_REASONS
 
 # Controls matching this pattern sell access — clicking them as a "PDF
@@ -84,12 +72,26 @@ def _is_purchase_control(text: str, href: str) -> bool:
     )
 
 
+class _RateLimited(Exception):
+    """Stop the batch after the publisher throttles a PDF request."""
+
+
+_BATCH_STOP = {"canceled", "rate_limited", "challenge_or_viewer_timeout", "browser_disconnected", "sso_redirect_stalled"}
+
+
 @dataclass
 class PaperRecord:
     doi: str
     title: str = ""
     published: str = ""
     url: str = ""
+    authors: str = ""
+    journal: str = ""
+    source_ids: list[str] = field(default_factory=list)
+
+    def payload(self) -> dict[str, Any]:
+        return {key: value for key, value in asdict(self).items()
+                if value or key in {"doi", "title", "published", "url"}}
 
 
 @dataclass
@@ -106,6 +108,14 @@ class DownloadResult:
     text_length: int = 0
     size_bytes: int = 0
     verified_match: bool = False
+    verification: str = ""
+    version: str = "unknown"
+    file_sha256: str = ""
+    retry_after: int = 0
+    access_signal: str = ""
+    network: str = ""
+    sso_attempted: bool = False
+    waiting_stage: str = ""
     diagnostic_path: str = ""
     supplementary_paths: list[str] = field(default_factory=list)
     supplementary_urls: list[str] = field(default_factory=list)
@@ -117,7 +127,13 @@ class DownloadResult:
 
 
 def safe_name(doi: str) -> str:
-    return re.sub(r"[^\w\-.]", "_", doi)
+    value = re.sub(r"[^\w\-.]", "_", doi).rstrip(".")
+    # Preserve familiar names for ordinary DOIs. Punctuation that would
+    # collapse distinct suffixes (such as "a/b" and "a_b") needs a suffix.
+    if len(value) > 130 or not re.fullmatch(r"10\.\d+/[\w.\-]+", doi) or doi.endswith("."):
+        suffix = hashlib.sha256(doi.casefold().encode()).hexdigest()[:12]
+        return f"{value[:116]}-{suffix}"
+    return value
 
 
 def fetch_est_records(
@@ -190,8 +206,11 @@ class PublisherBatchDownloader:
         include_supplementary: bool = False,
         supplementary_only: bool = False,
         supplementary_fast: bool = False,
+        control: JobControl | None = None,
     ) -> None:
+        self.control = control
         self.config = config or Config.load()
+        self._browser_profile_dir = str(self.config.chrome_profile_dir)
         self.profile = profile
         self.institution_query = institution_query.strip()
         config_aliases = (
@@ -215,7 +234,7 @@ class PublisherBatchDownloader:
         self._carsi_portal_preauth_attempted = False
         self._carsi_portal_preauth_done = False
         self._carsi_portal_preauth_events: list[dict[str, str]] = []
-        self._manual_challenge_alert_last_at = 0.0
+        self._manual_challenge_alerts: dict[str, float] = {}
 
     def run_records(
         self,
@@ -229,6 +248,36 @@ class PublisherBatchDownloader:
         concurrency: int = 1,
     ) -> dict[str, Any]:
         """Download all records and write summary/manifest artifacts."""
+        return self._run_batch(records, run_dir, retry_failed=retry_failed, target_verified=target_verified,
+                               attempt_cache=attempt_cache, skip_attempted=skip_attempted, concurrency=concurrency)
+
+    def run_records_with_context(
+        self,
+        context: Any,
+        records: list[PaperRecord],
+        run_dir: str | Path,
+        *,
+        retry_failed: bool = True,
+        target_verified: int | None = None,
+        attempt_cache: str | Path | None = None,
+        skip_attempted: bool = False,
+        resume_from: Path | list[Path] | None = None,
+        selected_dois: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Download records through an already-open browser context."""
+        ego = getattr(context, "_instsci_ego_lite", None)
+        if isinstance(ego, dict):
+            self._browser_profile_dir = ego.get("profile_dir", "")
+        return self._run_batch(records, run_dir, context=context, retry_failed=retry_failed,
+                               target_verified=target_verified, attempt_cache=attempt_cache,
+                               skip_attempted=skip_attempted, resume_from=resume_from, selected_dois=selected_dois)
+
+    def _run_batch(
+        self, records: list[PaperRecord], run_dir: str | Path, *, retry_failed: bool,
+        target_verified: int | None, attempt_cache: str | Path | None, skip_attempted: bool,
+        concurrency: int = 1, context: Any = None, resume_from: Path | list[Path] | None = None,
+        selected_dois: set[str] | None = None,
+    ) -> dict[str, Any]:
         run_path = Path(run_dir)
         run_path.mkdir(parents=True, exist_ok=True)
         target = target_verified if target_verified and target_verified > 0 else None
@@ -237,65 +286,114 @@ class PublisherBatchDownloader:
             worker_count = 1
         if target:
             worker_count = 1
+        if worker_count > 1:
+            from .browser_backend import resolve_backend
+            if resolve_backend(self.config) == "ego-lite":
+                # Chromium locks profiles. Parallel copies would start fresh
+                # EGO windows without the user's current authorization.
+                worker_count = 1
         attempt_cache_path = Path(attempt_cache) if attempt_cache else run_path / "attempts.jsonl"
-        (run_path / "records.json").write_text(
-            json.dumps([asdict(r) for r in records], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        (run_path / "dois.txt").write_text(
-            "\n".join(r.doi for r in records) + "\n",
-            encoding="utf-8",
-        )
+        write_json(run_path / "records.json", [record.payload() for record in records])
+        atomic_write(run_path / "dois.txt", ("\n".join(r.doi for r in records) + "\n").encode())
 
+        keys = [r.doi for r in records]
+        earlier = [resume_from] if isinstance(resume_from, Path) else resume_from or []
+        saved = history([run_path, *earlier], keys)
+        retained: list[DownloadResult] = []
         missing_reasons: dict[str, str] = {}
-        records_to_run = records
+        recovered: list[DownloadResult] = []
+        records_to_run = []
         cached_skipped = 0
-        if skip_attempted:
-            attempted_dois = self._read_attempted_dois(attempt_cache_path)
-            records_to_run = []
-            for record in records:
-                if record.doi.lower() in attempted_dois:
-                    cached_skipped += 1
-                    missing_reasons[record.doi.lower()] = "skipped_cached_attempt"
+        attempted = self._read_attempted_dois(attempt_cache_path) if skip_attempted else set()
+        for record in records:
+            key = record.doi.casefold()
+            directory, previous = saved.get(key, (run_path, {}))
+            checked = verified_artifact(
+                directory, record.payload(), previous,
+                supplementary_only=self.supplementary_only, include_supplementary=self.include_supplementary,
+            )
+            if checked:
+                recovered.append(DownloadResult(
+                    doi=record.doi, status="success", state="recovered",
+                    verified_match=checked["verified_match"], title=checked.get("article_title", ""),
+                    pdf_path=checked["pdf_path"], supplementary_paths=checked["supplementary_paths"],
+                    file_sha256=checked.get("file_sha256", ""), size_bytes=checked.get("size_bytes", 0),
+                    text_length=checked.get("text_length", 0), verification=checked.get("verification", ""),
+                    version=checked.get("version", "unknown"), network=checked.get("network", ""),
+                    access_signal=checked.get("access_signal", ""), sso_attempted=checked.get("sso_attempted", False),
+                ))
+            elif selected_dois is not None and key not in selected_dois:
+                if not self.supplementary_only and (copy := review_file(directory, previous)):
+                    retained.append(DownloadResult(
+                        doi=record.doi, status="unverified", state="retained_review",
+                        pdf_path=copy, file_sha256=previous["file_sha256"],
+                        reason=previous.get("reason") or "insufficient_identity",
+                        version=previous.get("version", "unknown"),
+                    ))
                 else:
-                    records_to_run.append(record)
+                    missing_reasons[key] = previous.get("reason") or "not_selected_for_resume"
+            elif key in attempted:
+                cached_skipped += 1
+                missing_reasons[key] = "skipped_cached_attempt"
+            else:
+                records_to_run.append(record)
 
-        results = self._run_once(
-            records_to_run,
-            run_path / "primary",
-            target_verified=target,
-            attempt_cache_path=attempt_cache_path,
-            phase="primary",
-            concurrency=worker_count,
-        )
-        primary_counts = self._count_results(results)
+        def run_phase(batch: list[PaperRecord], phase: str, remaining: int | None) -> list[DownloadResult]:
+            if not batch or (remaining is not None and remaining <= 0):
+                return []
+            if self.control and self.control.poll()[0]:
+                return [DownloadResult(doi=r.doi, status="failed", reason="canceled") for r in batch]
+            delay = cooldowns.remaining(self.config.cache_dir, profile_key(self.profile))
+            if delay:
+                return [DownloadResult(doi=r.doi, status="failed", reason="publisher_cooldown",
+                                       retry_after=delay) for r in batch]
+            if context is not None:
+                if phase == "primary":
+                    self._preauthenticate_carsi_portal(context)
+                return self._run_once_in_context(
+                    context, batch, run_path / phase, target_verified=remaining,
+                    attempt_cache_path=attempt_cache_path, phase=phase,
+                )
+            return self._run_once(
+                batch, run_path / phase, target_verified=remaining, attempt_cache_path=attempt_cache_path,
+                phase=phase, concurrency=worker_count if phase == "primary" else 1,
+            )
+
+        remaining = target - self._count_verified(recovered) if target else None
+        fresh = run_phase(records_to_run, "primary", remaining)
+        primary_counts = self._count_results(fresh)
+        results = recovered + retained + fresh
         target_reached = bool(target and self._count_verified(results) >= target)
-        if target_reached and len(results) < len(records_to_run):
-            for record in records_to_run[len(results):]:
+        self._mark_interrupted(records_to_run, fresh, missing_reasons)
+        if target_reached:
+            for record in records_to_run[len(fresh):]:
                 missing_reasons[record.doi.lower()] = "target_verified_reached"
 
-        failed_records = self._retry_candidates(records_to_run, results)
-
+        failed_records = self._retry_candidates(records_to_run, fresh)
         retry_results: list[DownloadResult] = []
-        if retry_failed and failed_records and not target_reached:
-            remaining_target = target - self._count_verified(results) if target else None
-            time.sleep(BROWSER_RETRY_COOLDOWN_SEC)
-            retry_results = self._run_once(
-                failed_records,
-                run_path / "retry",
-                target_verified=remaining_target,
-                attempt_cache_path=attempt_cache_path,
-                phase="retry",
-                concurrency=1,
-            )
+        if retry_failed and failed_records and not target_reached and not (self.control and self.control.canceled):
+            remaining = target - self._count_verified(results) if target else None
+            if self.control:
+                self.control.stage("retry_delay", doi="")
+                for _ in range(BROWSER_RETRY_COOLDOWN_SEC):
+                    if self.control.poll()[0]:
+                        break
+                    time.sleep(1)
+            else:
+                time.sleep(BROWSER_RETRY_COOLDOWN_SEC)
+            retry_results = run_phase(failed_records, "retry", remaining)
             retry_by_doi = {result.doi.lower(): result for result in retry_results}
-            results = [
-                retry_by_doi.get(result.doi.lower(), result)
-                for result in results
-            ]
+            results = [retry_by_doi.get(result.doi.lower(), result) for result in results]
             target_reached = bool(target and self._count_verified(results) >= target)
 
+        canceled = bool(self.control and self.control.canceled)
+        if self.control:
+            self.control.stage("saving", doi="")
+        if canceled:
+            for record in records:
+                missing_reasons.setdefault(record.doi.lower(), "canceled")
         summary = self._write_complete_artifacts(records, results, run_path, missing_reasons=missing_reasons)
+        summary["canceled"] = canceled
         summary["publisher"] = self.profile.name
         summary["primary"] = primary_counts
         summary["final"] = self._count_results(results)
@@ -312,114 +410,31 @@ class PublisherBatchDownloader:
         summary["include_supplementary"] = self.include_supplementary
         summary["supplementary_only"] = self.supplementary_only
         summary["supplementary_fast"] = self.supplementary_fast
-        summary["browser_profile_dir"] = str(Path(self.config.chrome_profile_dir))
-        (run_path / "summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return summary
-
-    def run_records_with_context(
-        self,
-        context: Any,
-        records: list[PaperRecord],
-        run_dir: str | Path,
-        *,
-        retry_failed: bool = True,
-        target_verified: int | None = None,
-        attempt_cache: str | Path | None = None,
-        skip_attempted: bool = False,
-    ) -> dict[str, Any]:
-        """Download records through an already-open browser context."""
-        run_path = Path(run_dir)
-        run_path.mkdir(parents=True, exist_ok=True)
-        target = target_verified if target_verified and target_verified > 0 else None
-        attempt_cache_path = Path(attempt_cache) if attempt_cache else run_path / "attempts.jsonl"
-        (run_path / "records.json").write_text(
-            json.dumps([asdict(r) for r in records], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        (run_path / "dois.txt").write_text(
-            "\n".join(r.doi for r in records) + "\n",
-            encoding="utf-8",
-        )
-
-        self._preauthenticate_carsi_portal(context)
-
-        missing_reasons: dict[str, str] = {}
-        records_to_run = records
-        cached_skipped = 0
-        if skip_attempted:
-            attempted_dois = self._read_attempted_dois(attempt_cache_path)
-            records_to_run = []
-            for record in records:
-                if record.doi.lower() in attempted_dois:
-                    cached_skipped += 1
-                    missing_reasons[record.doi.lower()] = "skipped_cached_attempt"
-                else:
-                    records_to_run.append(record)
-
-        results = self._run_once_in_context(
-            context,
-            records_to_run,
-            run_path / "primary",
-            target_verified=target,
-            attempt_cache_path=attempt_cache_path,
-            phase="primary",
-        )
-        primary_counts = self._count_results(results)
-        target_reached = bool(target and self._count_verified(results) >= target)
-        if target_reached and len(results) < len(records_to_run):
-            for record in records_to_run[len(results):]:
-                missing_reasons[record.doi.lower()] = "target_verified_reached"
-
-        failed_records = self._retry_candidates(records_to_run, results)
-
-        retry_results: list[DownloadResult] = []
-        if retry_failed and failed_records and not target_reached:
-            remaining_target = target - self._count_verified(results) if target else None
-            time.sleep(BROWSER_RETRY_COOLDOWN_SEC)
-            retry_results = self._run_once_in_context(
-                context,
-                failed_records,
-                run_path / "retry",
-                target_verified=remaining_target,
-                attempt_cache_path=attempt_cache_path,
-                phase="retry",
-            )
-            retry_by_doi = {result.doi.lower(): result for result in retry_results}
-            results = [
-                retry_by_doi.get(result.doi.lower(), result)
-                for result in results
-            ]
-            target_reached = bool(target and self._count_verified(results) >= target)
-
-        summary = self._write_complete_artifacts(records, results, run_path, missing_reasons=missing_reasons)
-        summary["publisher"] = self.profile.name
-        summary["primary"] = primary_counts
-        summary["final"] = self._count_results(results)
-        summary.update(self._retry_summary(results, retry_results, len(failed_records)))
-        summary["target_verified"] = target
-        summary["target_reached"] = target_reached
-        summary["skipped"] = max(0, len(records) - len(results) - cached_skipped)
-        summary["cached_skipped"] = cached_skipped
-        summary["carsi_portal_preauth"] = self.carsi_portal_preauth
-        summary["carsi_portal_preauth_attempted"] = self._carsi_portal_preauth_attempted
-        summary["carsi_portal_preauth_done"] = self._carsi_portal_preauth_done
-        summary["attempt_cache"] = str(attempt_cache_path)
-        summary["concurrency"] = 1
-        summary["include_supplementary"] = self.include_supplementary
-        summary["supplementary_only"] = self.supplementary_only
-        summary["supplementary_fast"] = self.supplementary_fast
-        summary["browser_profile_dir"] = str(Path(self.config.chrome_profile_dir))
-        (run_path / "summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        summary["browser_profile_dir"] = self._browser_profile_dir
+        summary["cooldown_seconds"] = cooldowns.remaining(self.config.cache_dir, profile_key(self.profile))
+        summary["recovered"] = len(recovered)
+        summary["new_verified"] = self._count_verified(results) - self._count_verified(recovered)
+        write_json(run_path / "summary.json", summary)
         return summary
 
     @staticmethod
+    def _mark_interrupted(
+        records: list[PaperRecord], results: list[DownloadResult], missing_reasons: dict[str, str]
+    ) -> None:
+        reason = next((r.reason for r in results if r.reason in _BATCH_STOP), "")
+        if reason:
+            attempted = {r.doi.lower() for r in results}
+            for record in records:
+                if record.doi.lower() not in attempted:
+                    missing_reasons[record.doi.lower()] = f"skipped_{reason}"
+
+    @staticmethod
     def _retry_candidates(records: list[PaperRecord], results: list[DownloadResult]) -> list[PaperRecord]:
+        if any(result.reason in {"canceled", "rate_limited", "publisher_cooldown", "browser_disconnected", "sso_redirect_stalled"} for result in results):
+            return []
+        # A later result can show that a prior per-article challenge did not stop the batch.
+        if results and results[-1].reason == "challenge_or_viewer_timeout":
+            return []
         eligible = {
             result.doi.lower() for result in results
             if result.status == "failed" and failure_category(result.reason, result.state) == "transient"
@@ -459,31 +474,24 @@ class PublisherBatchDownloader:
                 phase=phase,
             )
 
-        results: list[DownloadResult] = []
-        verified_count = 0
-
         context = self._launch_context()
         try:
             self._preauthenticate_carsi_portal(context)
-            for record in records:
-                if phase == "retry" and results:
-                    time.sleep(BROWSER_RETRY_INTERVAL_SEC)
-                result = self.fetch_one(context, record, run_dir)
-                results.append(result)
-                if result.ok and result.verified_match:
-                    verified_count += 1
-                self._append_attempt(attempt_cache_path, result, phase)
-                self._write_results(run_dir / "summary_partial.json", results)
-                if target_verified and verified_count >= target_verified:
-                    break
+            return self._run_once_in_context(
+                context, records, run_dir, target_verified=target_verified,
+                attempt_cache_path=attempt_cache_path, phase=phase,
+            )
         finally:
             try:
                 context.close()
             except Exception:
                 pass
 
-        self._write_results(run_dir / "summary.json", results)
-        return results
+    def _checkpoint(self, run_dir: Path, result: DownloadResult) -> None:
+        root = run_dir.parent if run_dir.name in {"primary", "retry"} else run_dir
+        if result.reason == "rate_limited":
+            cooldowns.remember(self.config.cache_dir, profile_key(self.profile), result.retry_after)
+        checkpoint(root, {**asdict(result), "publisher": self.profile.name, "article_title": result.title})
 
     def _run_once_in_context(
         self,
@@ -499,9 +507,16 @@ class PublisherBatchDownloader:
         results: list[DownloadResult] = []
         verified_count = 0
         for record in records:
+            if results and results[-1].reason in _BATCH_STOP:
+                break
             if phase == "retry" and results:
                 time.sleep(BROWSER_RETRY_INTERVAL_SEC)
+            if self.control:
+                self.control.stage("article", publisher=profile_key(self.profile), doi=record.doi)
+                if self.control.poll()[0]:
+                    break
             result = self.fetch_one(context, record, run_dir)
+            self._checkpoint(run_dir, result)
             results.append(result)
             if result.ok and result.verified_match:
                 verified_count += 1
@@ -534,9 +549,11 @@ class PublisherBatchDownloader:
         results_by_index: dict[int, DownloadResult] = {}
         results_lock = threading.Lock()
         attempt_lock = threading.Lock()
+        stop = threading.Event()
 
         def record_result(index: int, result: DownloadResult) -> None:
             with results_lock:
+                self._checkpoint(run_dir, result)
                 results_by_index[index] = result
                 partial = [results_by_index[item_index] for item_index in sorted(results_by_index)]
                 self._write_results(run_dir / "summary_partial.json", partial)
@@ -549,7 +566,12 @@ class PublisherBatchDownloader:
             context = self._launch_context(profile_dir=worker_profiles[worker_index])
             try:
                 for item_index, record in items:
-                    record_result(item_index, self.fetch_one(context, record, run_dir))
+                    if stop.is_set():
+                        break
+                    result = self.fetch_one(context, record, run_dir)
+                    if result.reason in _BATCH_STOP:
+                        stop.set()
+                    record_result(item_index, result)
             finally:
                 try:
                     context.close()
@@ -608,15 +630,22 @@ class PublisherBatchDownloader:
         headless = bool(getattr(self.config, "browser_headless", False))
         if require_interactive_browser:
             headless = False
-        return browser_backend.launch_persistent_context(
+        network_args = browser_backend.publisher_launch_args(self.config)
+        context = browser_backend.launch_persistent_context(
             str(profile_path),
             headless=headless,
             humanize=bool(getattr(self.config, "browser_humanize", True)),
             accept_downloads=True,
-            args=["--disable-features=CrossOriginOpenerPolicy"],
+            args=["--disable-features=CrossOriginOpenerPolicy", *network_args],
             config=self.config,
             launch_if_needed=bool(getattr(self.config, "ego_lite_auto_launch", False)),
         )
+        ego = getattr(context, "_instsci_ego_lite", None)
+        if profile_dir is None:
+            self._browser_profile_dir = ego.get("profile_dir", "") if isinstance(ego, dict) else str(profile_path)
+        attached = isinstance(ego, dict) and ego.get("process") is None
+        context._instsci_publisher_network = "attached" if attached else ("direct" if network_args else "system")
+        return context
 
     def _preauthenticate_carsi_portal(self, context: Any) -> bool:
         if not self.carsi_portal_preauth:
@@ -632,6 +661,11 @@ class PublisherBatchDownloader:
             self._select_carsi_portal_institution(page, result)
             deadline = time.time() + max(1, self.login_timeout_sec)
             while time.time() < deadline:
+                if self.control:
+                    reason, paused = self.control.poll(page, "institution_login")
+                    deadline += paused
+                    if reason:
+                        return False
                 if self._carsi_portal_authenticated(page):
                     self._event(result, "carsi_portal_authenticated", getattr(page, "url", ""))
                     self._carsi_portal_preauth_done = True
@@ -766,31 +800,39 @@ class PublisherBatchDownloader:
                     return result
                 self._event(result, "elsevier_api_supplementary_fallback", result.reason or "no_api_attachments")
 
+            browser = getattr(context, "browser", None)
+            if browser is not None and browser.is_connected() is False:
+                result.state = result.reason = "browser_disconnected"
+                return result
             page = context.new_page()
+            route = getattr(context, "_instsci_publisher_network", "external")
+            result.network = str(route) if isinstance(route, str) else "external"
+            self._event(result, "publisher_network", result.network)
             self._event(result, "article_open", result.article_url)
             if not self._ensure_login(page, result):
-                if self._article_access_available(page):
+                if not result.reason and self._article_access_available(page):
                     self._event(result, "login_completed_after_timeout", getattr(page, "url", ""))
                 else:
-                    result.reason = self._login_block_reason(page) or "sso_required"
+                    result.reason = result.reason or self._login_block_reason(page) or "sso_required"
                     result.state = result.reason
-                    self._write_diagnostic(page, result, run_dir)
+                    if not self._page_closed(page):
+                        self._write_diagnostic(page, result, run_dir)
                     return result
 
             time.sleep(2)
             if self._looks_logged_out(page):
                 self._event(result, "auth_wall_after_article_load", getattr(page, "url", ""))
                 if not self._complete_login_from_current_page(page, result):
-                    if self._article_access_available(page):
+                    if not result.reason and self._article_access_available(page):
                         self._event(result, "login_completed_after_timeout", getattr(page, "url", ""))
                     else:
-                        result.reason = self._login_block_reason(page) or "sso_required"
+                        result.reason = result.reason or self._login_block_reason(page) or "sso_required"
                         result.state = result.reason
                         self._write_diagnostic(page, result, run_dir)
                         return result
                 time.sleep(2)
                 if self._looks_logged_out(page):
-                    result.reason = self._login_block_reason(page) or "sso_required"
+                    result.reason = result.reason or self._login_block_reason(page) or "sso_required"
                     result.state = result.reason
                     self._write_diagnostic(page, result, run_dir)
                     return result
@@ -798,6 +840,10 @@ class PublisherBatchDownloader:
             result.final_url = page.url
             result.title = self._title(page)
             result.state = "article_loaded"
+            result.access_signal = ("institution_banner" if self._has_publisher_institution_session(page)
+                                    else "article_visible")
+            if self.control:
+                self.control.stage("article")
             self._hold_after_login(page, result)
             supplementary_candidates = self._supplementary_candidates(page, record.doi)
             if self.supplementary_only:
@@ -830,7 +876,17 @@ class PublisherBatchDownloader:
                 result.state = result.reason
                 self._write_diagnostic(page, result, run_dir)
                 return result
+            if self.control:
+                self.control.stage("file")
+                if self.control.poll()[0]:
+                    result.state = result.reason = "canceled"
+                    return result
             pdf_bytes, pdf_url = self._capture_pdf(page, record.doi, result)
+            if not pdf_bytes and result.reason:
+                result.state = result.reason
+                if not result.diagnostic_path:
+                    self._write_diagnostic(page, result, run_dir)
+                return result
             if not pdf_bytes:
                 if self._looks_logged_out(page):
                     self._event(result, "auth_wall_after_pdf_attempt", getattr(page, "url", ""))
@@ -839,13 +895,13 @@ class PublisherBatchDownloader:
                         result.title = self._title(page)
                         result.state = "article_loaded_after_sso"
                         pdf_bytes, pdf_url = self._capture_pdf(page, record.doi, result)
-                    elif self._article_access_available(page):
+                    elif not result.reason and self._article_access_available(page):
                         self._event(result, "login_completed_after_timeout", getattr(page, "url", ""))
                         result.final_url = page.url
                         result.title = self._title(page)
                         result.state = "article_loaded_after_sso"
                         pdf_bytes, pdf_url = self._capture_pdf(page, record.doi, result)
-                    block_reason = self._login_block_reason(page)
+                    block_reason = result.reason or self._login_block_reason(page)
                     if not pdf_bytes and (block_reason or self._looks_logged_out(page)):
                         result.reason = block_reason or "sso_required"
                         result.state = result.reason
@@ -877,19 +933,25 @@ class PublisherBatchDownloader:
                 self._write_diagnostic(page, result, run_dir)
                 return result
 
+            if self.control:
+                self.control.stage("verifying")
             pdf_dir = run_dir / "pdfs"
             pdf_dir.mkdir(parents=True, exist_ok=True)
             pdf_path = pdf_dir / f"{safe_name(record.doi)}.pdf"
-            pdf_path.write_bytes(pdf_bytes)
+            atomic_write(pdf_path, pdf_bytes)
             text = pdf_extractor.extract_from_bytes(pdf_bytes)
-            result.status = "success"
-            result.reason = ""
+            identity = self._document_check(text, record, fallback_title=result.title, data=pdf_bytes)
+            result.status = "success" if identity.verified else "unverified"
+            result.reason = "" if identity.verified else identity.reason
+            result.verification = identity.reason
+            result.version = identity.version
+            result.file_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
             result.state = "pdf_response_captured"
             result.pdf_url = pdf_url
-            result.pdf_path = str(pdf_path)
+            result.pdf_path = str(pdf_path.resolve())
             result.size_bytes = len(pdf_bytes)
             result.text_length = len(text or "")
-            result.verified_match = self._text_matches_record(text, record, fallback_title=result.title)
+            result.verified_match = identity.verified
             if supplementary_candidates:
                 self._download_supplementary_materials(
                     page,
@@ -903,7 +965,15 @@ class PublisherBatchDownloader:
                 encoding="utf-8",
             )
             return result
+        except _RateLimited as exc:
+            result.retry_after = exc.args[0] if exc.args else 0
+            result.state = result.reason = "rate_limited"
+            self._event(result, result.state, "429")
+            return result
         except Exception as exc:
+            if page is not None and self._page_closed(page):
+                result.state = result.reason = "browser_disconnected"
+                return result
             result.reason = f"{type(exc).__name__}: {exc}"
             result.state = "unexpected_error"
             if page is not None:
@@ -912,10 +982,14 @@ class PublisherBatchDownloader:
         finally:
             if page is not None:
                 self._hold_after_run(page, result)
-                try:
-                    page.close()
-                except Exception:
-                    pass
+                keep_open = self.control and result.reason in {
+                    "sso_required", "challenge_or_viewer_timeout", "sso_redirect_stalled",
+                }
+                if not keep_open:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
 
     def _hold_after_login(self, page: Any, result: DownloadResult) -> None:
         if not self.post_login_hold_sec:
@@ -939,60 +1013,158 @@ class PublisherBatchDownloader:
         while time.time() < deadline:
             time.sleep(min(5, max(1, int(deadline - time.time()))))
 
+    @staticmethod
+    def _page_closed(page: Any) -> bool:
+        check = getattr(page, "is_closed", None)
+        return callable(check) and check() is True
+
+    @staticmethod
+    def _wait_in_browser(page: Any, seconds: float) -> None:
+        # Keep the sync driver's navigation, response and popup callbacks running.
+        wait = getattr(page, "wait_for_timeout", None)
+        if callable(wait):
+            wait(max(1, int(seconds * 1000)))
+        else:
+            time.sleep(seconds)
+
+    def _empty_wiley_login_response(self, page: Any) -> bool:
+        """Distinguish an empty IdP response from a form awaiting the user."""
+        if self.profile.name.lower() != "wiley" or not self._is_human_login_page(page):
+            return False
+        try:
+            return page.evaluate("""() => {
+              const n = performance.getEntriesByType('navigation')[0];
+              return document.readyState === 'complete' && document.contentType === 'text/plain'
+                && n?.responseStatus === 200 && n.decodedBodySize === 0
+                && document.body?.childElementCount === 0 && !document.body.textContent.trim()
+                && document.scripts.length === 0 && !window.frames.length;
+            }""") is True
+        except Exception:
+            # A redirect can replace the page between two checks.
+            return False
+
     def _ensure_login(self, page: Any, result: DownloadResult) -> bool:
-        page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
-        time.sleep(3)
+        response = page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
+        self._wait_in_browser(page, 3)
+        status = getattr(response, "status", None)
+        errors = {403: "access_denied", 429: "rate_limited", 503: "publisher_temporarily_unavailable"}
+        # Wiley can serve a normal institutional access wall with a 403.
+        access_wall = (status == 403 and self.profile.name.lower() == "wiley"
+                       and self._wiley_institution_login_visible(page))
+        if status in errors and not access_wall and not self._is_challenge_page(page):
+            result.reason = errors[status]
+            if status == 429:
+                result.retry_after = cooldowns.retry_after(response)
+            self._event(result, result.reason, str(status))
+            return False
         if not self._wait_for_challenge(page, result):
             return False
+        if error := self._publisher_error(page):
+            result.reason = error
+            return False
         self._dismiss_cookie_banners(page, result)
-        if not self._looks_logged_out(page):
+        if not access_wall and not self._looks_logged_out(page):
+            self._event(result, "article_without_login", "No interactive sign-in requested")
             return True
 
         return self._complete_login_from_current_page(page, result)
 
     def _complete_login_from_current_page(self, page: Any, result: DownloadResult) -> bool:
+        if (not self.institution_query and not self.institution_aliases
+                and not self._is_human_login_page(page) and not self._is_challenge_page(page)):
+            result.state = result.reason = "institution_required"
+            self._event(result, "institution_required", "Article requires login. Supply --institution for SSO.")
+            return False
         result.state = "sso_required"
-        self._event(result, "sso_start", page.url)
-        self._dismiss_cookie_banners(page, result)
-        self._click_sso_entry(page, result)
-        time.sleep(5)
-        if not self._is_human_login_page(page):
+        result.sso_attempted = True
+        if self.control:
+            self.control.stage("sso")
+        self._event(result, "sso_start", urlparse(page.url).hostname or "")
+        if self._wiley_reader(page, result.doi) and self._article_access_available(page):
+            return True
+        if not self._is_human_login_page(page) and not self._is_challenge_page(page):
             self._dismiss_cookie_banners(page, result)
-            self._click_openathens_entry(page, result)
-            time.sleep(2)
-        if not self._is_human_login_page(page):
+            self._click_sso_entry(page, result)
+            self._wait_in_browser(page, 5)
+        if not self._is_human_login_page(page) and not self._is_challenge_page(page):
+            if error := self._publisher_error(page):
+                result.reason = error
+                return False
+            if self._article_access_available(page) and not self._wiley_institution_login_visible(page):
+                return True
+            self._dismiss_cookie_banners(page, result)
+            if self._click_openathens_entry(page, result):
+                self._wait_in_browser(page, 2)
+        if not self._is_human_login_page(page) and not self._is_challenge_page(page):
             self._select_institution(page, result)
 
         deadline = time.time() + self.login_timeout_sec
         last_state = ""
         last_auto_action = ""
         last_auto_action_at = 0.0
+        recovered_empty_login = False
         while time.time() < deadline:
-            time.sleep(3)
-            marker = f"{self._title(page)} | {getattr(page, 'url', '')[:160]}"
+            self._wait_in_browser(page, 3)
+            if self._page_closed(page):
+                result.reason = "browser_disconnected"
+                return False
+            current = urlparse(str(getattr(page, "url", "")))
+            marker = f"{self._title(page)} | {current.hostname or ''}{current.path[:120]}"
             if marker != last_state:
                 self._event(result, "login_state", marker)
                 last_state = marker
+            if result.reason:
+                return False
             if self._is_human_login_page(page):
+                if not self._empty_wiley_login_response(page):
+                    result.waiting_stage = "institution_login"
+                    if self.control:
+                        reason, paused = self.control.poll(page, result.waiting_stage)
+                        deadline += paused
+                        if reason:
+                            result.reason = reason
+                            return False
+                    continue
+                self._wait_in_browser(page, 2)
+                if not self._empty_wiley_login_response(page):
+                    continue
+                if recovered_empty_login:
+                    result.reason = "sso_redirect_stalled"
+                    self._event(result, result.reason, "empty institution response after restart")
+                    return False
+                # Restart from the publisher once, never reload or resubmit an IdP POST.
+                recovered_empty_login = True
+                self._event(result, "wiley_empty_login_restart", "empty institution response")
+                page.goto(self.profile.article_url(result.doi), wait_until="domcontentloaded", timeout=60_000)
+                last_auto_action = ""
                 continue
-            self._dismiss_cookie_banners(page, result)
-            self._click_optional_continue(page, result)
+            if self.control:
+                self.control.stage("sso")
+            if error := self._publisher_error(page):
+                result.reason = error
+                return False
             if self._is_challenge_page(page):
                 if self._wait_for_challenge(page, result, deadline=deadline):
                     continue
                 self._event(result, "challenge_or_viewer_timeout", self._body_text(page, 500))
                 return False
+            self._dismiss_cookie_banners(page, result)
+            self._click_optional_continue(page, result)
             if self._return_to_record_article_if_needed(page, result, result.doi):
                 if not self._looks_logged_out(page):
                     return True
                 continue
+            if result.reason:
+                return False
             if self._article_access_available(page):
                 return True
             if self._has_publisher_institution_session(page) and not self._is_success_article_url(getattr(page, "url", "")):
                 try:
                     page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
                     self._event(result, "institution_session_return_article", result.article_url)
-                    time.sleep(3)
+                    self._wait_in_browser(page, 3)
+                    if self._is_challenge_page(page):
+                        continue
                     self._dismiss_cookie_banners(page, result)
                     if not self._looks_logged_out(page):
                         return True
@@ -1005,19 +1177,21 @@ class PublisherBatchDownloader:
                 return False
             if marker != last_auto_action or time.time() - last_auto_action_at > 10:
                 if self._select_institution(page, result):
-                    time.sleep(2)
+                    self._wait_in_browser(page, 2)
                     last_auto_action = marker
                     last_auto_action_at = time.time()
                     continue
+                if result.reason:
+                    return False
                 if self._looks_logged_out(page) and self._click_sso_entry(page, result):
-                    time.sleep(2)
+                    self._wait_in_browser(page, 2)
                     if not self._is_human_login_page(page):
                         self._select_institution(page, result)
                     last_auto_action = marker
                     last_auto_action_at = time.time()
                     continue
                 if self._click_openathens_entry(page, result):
-                    time.sleep(2)
+                    self._wait_in_browser(page, 2)
                     if not self._is_human_login_page(page):
                         self._select_institution(page, result)
                     last_auto_action = marker
@@ -1032,12 +1206,26 @@ class PublisherBatchDownloader:
             try:
                 page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
                 self._event(result, "institution_session_return_article", result.article_url)
-                time.sleep(3)
+                self._wait_in_browser(page, 3)
                 self._dismiss_cookie_banners(page, result)
                 return not self._looks_logged_out(page)
             except Exception as exc:
                 self._event(result, "institution_session_return_error", f"{type(exc).__name__}: {exc}")
         return False
+
+    def _publisher_error(self, page: Any) -> str:
+        # Only classify error pages, not an article discussing an HTTP status code.
+        for raw in (self._title(page), self._body_text(page, 500)):
+            text = " ".join(raw.lower().split())
+            if re.match(r"^(?:error |http )?429\b.{0,30}too many requests|^too many requests\b", text):
+                return "rate_limited"
+            if re.match(r"^(?:error |http )?503\b.{0,40}(?:service unavailable|backend)", text) or (
+                "503 backend is unhealthy" in text and "service unavailable" in text
+            ):
+                return "publisher_temporarily_unavailable"
+            if re.match(r"^(?:error |http )?403\b.{0,30}(?:forbidden|access denied)", text):
+                return "access_denied"
+        return ""
 
     def _login_block_reason(self, page: Any) -> str:
         current_url = str(getattr(page, "url", "") or "").lower()
@@ -1055,6 +1243,8 @@ class PublisherBatchDownloader:
             or ("ray id:" in haystack and "cloudflare" in haystack)
         ):
             return "challenge_or_viewer_timeout"
+        if error := self._publisher_error(page):
+            return error
         if self.profile.name.lower() == "world scientific" and "worldscientific.com/action/ssostart" in current_url:
             if "find your institution" in haystack or "type the name of your institution" in haystack:
                 return ""
@@ -1081,6 +1271,38 @@ class PublisherBatchDownloader:
     def _click_sso_entry(self, page: Any, result: DownloadResult | None = None) -> bool:
         if self._is_human_login_page(page):
             return False
+        if self.profile.name.lower() == "ieee" and self.institution_query:
+            names = "|".join(re.escape(n) for n in (self.institution_query, *self.institution_aliases) if n)
+            try:
+                saved = page.get_by_text(re.compile(rf"^Access through\s+(?:{names})$", re.I)).first
+                if saved.is_visible():
+                    saved.click(timeout=5_000)
+                    if result is not None:
+                        self._event(result, "institution_selected", "IEEE remembered institution")
+                    return True
+            except Exception:
+                pass
+        if self.profile.name.lower() == "science" and self._is_success_article_url(getattr(page, "url", "")):
+            # The recommended institution can be disabled even when the formal search works.
+            try:
+                entry = page.locator('a:visible:text-is("Log in"),a:visible:text-is("LOG IN")').first
+                if entry.is_visible():
+                    entry.click(timeout=5_000)
+                    if result is not None:
+                        self._event(result, "science_institution_login", "Log in")
+                    return True
+            except Exception:
+                pass
+        if self.profile.name.lower() == "wiley" and "/doi/epdf/" in getattr(page, "url", ""):
+            try:
+                entry = page.get_by_text(re.compile(r"^get full access$", re.I)).first
+                if entry.is_visible():
+                    entry.click(timeout=5_000)
+                    if result is not None:
+                        self._event(result, "wiley_access_options", "Get Full Access")
+                    return True
+            except Exception:
+                pass
         if self._open_aps_article_institution_login(page, result):
             return True
         if self.profile.name.lower() == "aps":
@@ -1606,6 +1828,10 @@ class PublisherBatchDownloader:
                   ].join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
                   const controls = [...document.querySelectorAll('button,a,[role="button"],input[type="button"],input[type="submit"]')]
                     .filter(visible);
+                  // "Close" on the page may dismiss the institution picker or reader.
+                  const cookieControl = el => textOf(el).includes('cookie') || el.closest(
+                    '[id*="cookie" i],[class*="cookie" i],[id*="onetrust" i],[class*="consent" i]'
+                  ) || el.closest('[role="dialog"]')?.innerText.toLowerCase().includes('cookie');
                   const patterns = [
                     'accept all',
                     'accept cookies',
@@ -1617,9 +1843,9 @@ class PublisherBatchDownloader:
                     '×'
                   ];
                   const exactOnly = ['accept', 'close'];
-                  const target = controls.find((el) => {
+                  const target = controls.find(el => /accept (only )?necessary cookies/.test(textOf(el))) || controls.find((el) => {
                     const text = textOf(el);
-                    if (!text) return false;
+                    if (!text || !cookieControl(el)) return false;
                     return patterns.some((pattern) => text === pattern || (!exactOnly.includes(pattern) && text.includes(pattern)));
                   });
                   if (!target) return null;
@@ -1663,6 +1889,10 @@ class PublisherBatchDownloader:
         if self._is_human_login_page(page):
             return False
         current_url = str(getattr(page, "url", "") or "")
+        if self._wiley_institution_picker(page):
+            return False  # Let the publisher's exact institution chooser handle this page.
+        if self.profile.name.lower() == "science" and urlparse(current_url).hostname in {"www.science.org", "science.org"}:
+            return False
         lower_url = current_url.lower()
         parsed = urlparse(current_url)
         host = (parsed.netloc or "").lower()
@@ -1718,13 +1948,78 @@ class PublisherBatchDownloader:
             return False
         return False
 
-    def _select_institution(self, page: Any, result: DownloadResult) -> bool:
-        if self._is_human_login_page(page):
+    def _wiley_institution_picker(self, page: Any) -> bool:
+        if self.profile.name.lower() != "wiley" or not self.institution_query:
             return False
+        host = urlparse(str(getattr(page, "url", ""))).hostname or ""
+        if host != "wiley.com" and not host.endswith(".wiley.com"):
+            return False
+        try:
+            return page.get_by_placeholder("Enter institution name").first.is_visible() is True
+        except Exception:
+            return False
+
+    def _select_science_institution(self, page: Any, result: DownloadResult) -> bool:
+        return self._select_named_institution(page, result, "Type the name of your institution")
+
+    def _select_named_institution(self, page: Any, result: DownloadResult, placeholder: str) -> bool:
+        if not self.institution_query:
+            return False
+        try:
+            search = page.get_by_placeholder(placeholder).first
+            if not search.is_visible():
+                return False
+            if self.profile.name.lower() == "wiley":
+                search.fill(self.institution_query, timeout=5_000)
+            else:
+                search.fill("")
+                search.press_sequentially(self.institution_query, delay=50, timeout=8_000)
+            self._event(result, "institution_search", self.profile.name)
+            names = [self.institution_query, *self.institution_aliases]
+            pattern = re.compile(r"^(?:" + "|".join(re.escape(n) for n in names if n) + r")(?:\s*\(OpenAthens\))?$", re.I)
+            option = page.get_by_text(pattern).first
+            option.click(timeout=5_000)
+            self._event(result, "institution_selected", self.profile.name)
+            return True
+        except Exception:
+            return False
+
+    def _select_institution(self, page: Any, result: DownloadResult) -> bool:
+        if result.reason or self._is_human_login_page(page) or self._is_challenge_page(page):
+            return False
+        if error := self._publisher_error(page):
+            result.reason = error
+            return False
+        if self.profile.name.lower() != "acs" or not hasattr(page, "on"):
+            return self._choose_institution(page, result)
+
+        # ACS can reject the chooser request while leaving the previous form visible.
+        def check_response(response: Any) -> None:
+            url = urlparse(response.url)
+            if url.hostname != "pubs.acs.org" or response.status not in (403, 429):
+                return
+            if not re.search(r"institution|ssostart|shibboleth|federation", url.path, re.I):
+                return
+            result.reason = "rate_limited" if response.status == 429 else "access_denied"
+            if response.status == 429:
+                result.retry_after = cooldowns.retry_after(response)
+            self._event(result, result.reason, str(response.status))
+
+        page.on("response", check_response)
+        try:
+            return self._choose_institution(page, result) and not result.reason
+        finally:
+            page.remove_listener("response", check_response)
+
+    def _choose_institution(self, page: Any, result: DownloadResult) -> bool:
         current_url = str(getattr(page, "url", "") or "")
         host = (urlparse(current_url).netloc or "").lower()
         if host.endswith("tsinghua.edu.cn"):
             return False
+        if self._wiley_institution_picker(page):
+            return self._select_named_institution(page, result, "Enter institution name")
+        if self.profile.name.lower() == "science" and host in {"www.science.org", "science.org"}:
+            return self._select_science_institution(page, result)
         if self._select_recent_institution(page, result):
             return True
         if not self.institution_query:
@@ -1742,14 +2037,24 @@ class PublisherBatchDownloader:
                 if inp.is_visible(timeout=5_000):
                     inp.fill(self.institution_query)
                     self._event(result, "institution_search", selector)
-                    time.sleep(2)
+                    if hasattr(page, "wait_for_timeout"):
+                        page.wait_for_timeout(2_000)
+                    else:
+                        time.sleep(2)
                     if self.profile.name.lower() == "acs" and "pubs.acs.org/action/ssostart" in current_url.lower():
+                        if result.reason:
+                            return False
                         try:
                             inp.press("Enter", timeout=3_000)
                         except TypeError:
                             inp.press("Enter")
                         self._event(result, "institution_search_submitted", selector)
-                        time.sleep(3)
+                        if hasattr(page, "wait_for_timeout"):
+                            page.wait_for_timeout(3_000)
+                        else:
+                            time.sleep(3)
+                        if result.reason or self._publisher_error(page) or self._is_challenge_page(page):
+                            return False
                         self._click_optional_continue(page, result)
                         return True
                     if self._click_institution_search_result(page, result):
@@ -2200,22 +2505,56 @@ class PublisherBatchDownloader:
         page.on("response", on_response)
         try:
             self._return_to_record_article_if_needed(page, result, doi)
+            if result.reason:
+                return None, ""
+            if self._wiley_reader(page, doi) and self._looks_logged_out(page):
+                result.reason = "sso_required"
+                return None, ""
             if self.profile.name.lower() == "wiley" and self._click_wiley_read_full_text_entry(page, result):
-                time.sleep(3)
-                self._wait_for_challenge(page, result)
+                self._wait_in_browser(page, 3)
+                if not self._wait_for_challenge(page, result):
+                    result.reason = result.reason or "challenge_or_viewer_timeout"
+                    return None, ""
                 self._dismiss_cookie_banners(page, result)
                 if self._looks_logged_out(page) or self._wiley_institution_login_visible(page):
-                    self._complete_login_from_current_page(page, result)
-                    self._return_to_record_article_if_needed(page, result, doi)
-            body, final_url = self._capture_pdf_with_browser_cookies(page, doi, result)
-            if body:
-                captured["bytes"] = body
-                captured["url"] = final_url
-                return captured["bytes"], str(captured["url"])
-            clicked_pdf_entry = self._click_pdf_entry(page, result, doi=doi)
+                    if not self._complete_login_from_current_page(page, result):
+                        result.reason = result.reason or self._login_block_reason(page) or "sso_required"
+                        return None, ""
+                    if self._wiley_reader(page, doi) and self._looks_logged_out(page):
+                        result.reason = "sso_required"
+                        return None, ""
+            # A ScienceDirect article and its file host can have distinct verification
+            # states. Use View PDF in the authorized browser before any cookie replay.
+            if self.profile.name.lower() != "elsevier" or not self._elsevier_has_full_text_access(
+                self._body_text(page, 5_000).lower()
+            ):
+                body, final_url = self._capture_pdf_with_browser_cookies(page, doi, result)
+                if body:
+                    return body, final_url
+            if self._wiley_reader(page, doi):
+                body, final_url = self._download_wiley_reader(page, result)
+                if body or result.reason:
+                    return body, final_url
+                clicked_pdf_entry = False
+            elif self.profile.name.lower() == "elsevier":
+                clicked_pdf_entry, body, final_url = self._capture_pdf_click(
+                    page, result, lambda: self._click_pdf_entry(page, result, doi=doi)
+                )
+                if body or result.reason:
+                    return body, final_url
+                if captured["bytes"]:
+                    return captured["bytes"], str(captured["url"])
+            else:
+                clicked_pdf_entry = self._click_pdf_entry(page, result, doi=doi)
             if clicked_pdf_entry:
-                time.sleep(5)
-                self._wait_for_challenge(page, result)
+                self._wait_in_browser(page, 5)
+                if not self._wait_for_challenge(page, result):
+                    result.reason = result.reason or "challenge_or_viewer_timeout"
+                    return None, ""
+                if not captured["bytes"] and self._wiley_reader(page, doi):
+                    body, final_url = self._download_wiley_reader(page, result)
+                    if body or result.reason:
+                        return body, final_url
                 if not captured["bytes"]:
                     body, final_url = self._fetch_page_state_pdf(page, doi=doi)
                     if body:
@@ -2230,6 +2569,8 @@ class PublisherBatchDownloader:
                 self._event(result, "pdf_candidate", pdf_url)
                 if self._should_use_async_pdf_navigation(pdf_url):
                     body, final_url = self._capture_pdf_via_async_navigation(page, pdf_url, result)
+                    if result.reason:
+                        return None, ""
                     if body:
                         captured["bytes"] = body
                         captured["url"] = final_url
@@ -2238,6 +2579,10 @@ class PublisherBatchDownloader:
                 try:
                     response = page.goto(pdf_url, wait_until="commit", timeout=self.pdf_timeout_ms)
                     if response is not None and not captured["bytes"]:
+                        if getattr(response, "status", None) == 429:
+                            result.reason = "rate_limited"
+                            result.retry_after = cooldowns.retry_after(response)
+                            return None, ""
                         response_url = str(getattr(response, "url", "") or "")
                         if self._should_defer_response_body(response_url):
                             captured["deferred_url"] = response_url
@@ -2251,6 +2596,8 @@ class PublisherBatchDownloader:
                         if body:
                             captured["bytes"] = body
                             captured["url"] = final_url
+                except _RateLimited:
+                    raise
                 except Exception as exc:
                     self._event(result, "pdf_navigation_error", f"{type(exc).__name__}: {exc}")
                     if self._is_download_navigation_abort(exc):
@@ -2258,7 +2605,9 @@ class PublisherBatchDownloader:
                         if body:
                             captured["bytes"] = body
                             captured["url"] = final_url
-                self._wait_for_challenge(page, result)
+                if not self._wait_for_challenge(page, result):
+                    result.reason = result.reason or "challenge_or_viewer_timeout"
+                    return None, ""
                 time.sleep(3)
                 if not captured["bytes"]:
                     body, final_url = self._fetch_page_state_pdf(page, extra_urls=[str(captured["deferred_url"])], doi=doi)
@@ -2294,57 +2643,164 @@ class PublisherBatchDownloader:
         return self._fetch_pdf_url_with_browser_state(url, page)
 
     def _click_wiley_read_full_text_entry(self, page: Any, result: DownloadResult) -> bool:
-        """Use Wiley's full-text access path before trying PDF/ePDF links."""
+        """Follow only the current article's full text, never a reference or recommendation."""
+        current = str(getattr(page, "url", "") or "")
+        if not result.doi or belongs_to_current_article(self.profile, current, doi=result.doi):
+            return False
+        if self._wiley_full_access(page):
+            return False
         try:
-            detail = page.evaluate(
-                """
-                () => {
-                  const norm = (value) => (value || '').toString().replace(/\\s+/g, ' ').trim();
-                  const visible = (el) => {
-                    const rect = el.getBoundingClientRect();
-                    const style = window.getComputedStyle(el);
-                    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                  };
-                  const hrefOf = (el) => {
-                    const raw = el.href || el.getAttribute('href') || el.getAttribute('formaction') || '';
-                    if (!raw) return '';
-                    try { return new URL(raw, location.href).href; } catch { return raw; }
-                  };
-                  const controls = [...document.querySelectorAll('a,button,[role="button"],input[type="button"],input[type="submit"]')]
-                    .filter(visible)
-                    .map((el) => {
-                      const text = norm(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '');
-                      const href = hrefOf(el);
-                      const haystack = `${text} ${href} ${el.className || ''} ${el.id || ''}`.toLowerCase();
-                      const readFullText = /\\bread the full text\\b/i.test(text) || href.toLowerCase().includes('/doi/full/');
-                      if (!readFullText) return null;
-                      if (haystack.includes('pdf') || haystack.includes('account') || haystack.includes('register')) return null;
-                      const rect = el.getBoundingClientRect();
-                      const exactScore = /^read the full text$/i.test(text) ? 100 : 0;
-                      const hrefScore = href.toLowerCase().includes('/doi/full/') ? 30 : 0;
-                      return {el, text, href, rect, score: exactScore + hrefScore - Math.max(0, rect.top / 1000)};
-                    })
-                    .filter(Boolean)
-                    .sort((a, b) => b.score - a.score);
-                  const target = controls[0];
-                  if (!target) return null;
-                  target.el.scrollIntoView({block: 'center', inline: 'center'});
-                  target.el.click();
-                  return {
-                    selector: 'wiley-read-full-text',
-                    text: target.text.slice(0, 200),
-                    href: target.href.slice(0, 500),
-                    score: Math.round(target.score)
-                  };
-                }
-                """
-            )
-            if isinstance(detail, dict) and detail.get("text"):
-                self._event(result, "wiley_read_full_text_clicked", json.dumps(detail, ensure_ascii=False))
+            links = page.locator('a[href*="/doi/full/"]:visible')
+            for link in links.all():
+                href = urljoin(current, link.get_attribute("href") or "")
+                if not belongs_to_current_article(self.profile, href, doi=result.doi):
+                    continue
+                link.click(timeout=5_000)
+                self._event(result, "wiley_read_full_text_clicked", "Read the full text: " + href)
                 return True
         except Exception as exc:
-            self._event(result, "wiley_read_full_text_error", f"{type(exc).__name__}: {exc}")
+            self._event(result, "wiley_read_full_text_error", type(exc).__name__)
         return False
+
+    def _wiley_full_access(self, page: Any) -> bool:
+        try:
+            return page.get_by_text(re.compile(r"^Full Access$", re.I)).first.is_visible()
+        except Exception:
+            return False
+
+    def _wiley_reader(self, page: Any, doi: str) -> bool:
+        url = str(getattr(page, "url", "") or "")
+        return (
+            self.profile.name.lower() == "wiley" and bool(doi)
+            and "/doi/epdf/" in urlparse(url).path.lower()
+            and belongs_to_current_article(self.profile, url, doi=doi)
+        )
+
+    @staticmethod
+    def _pdf_viewer_ready(page: Any) -> bool:
+        try:
+            return page.evaluate("""() => document.contentType === 'application/pdf' ||
+                !!document.querySelector('embed[type="application/pdf"],pdf-viewer')""") is True
+        except Exception:
+            return False
+
+    def _capture_pdf_click(self, page: Any, result: DownloadResult, click: Any) -> tuple[bool, bytes | None, str]:
+        """Observe just this article and popups created by its PDF action."""
+        downloads: list[Any] = []
+        popups: list[Any] = []
+
+        def downloaded(item: Any) -> None:
+            downloads.append(item)
+
+        def opened(tab: Any) -> None:
+            popups.append(tab)
+            tab.on("download", downloaded)
+
+        page.on("download", downloaded)
+        page.on("popup", opened)
+        try:
+            if not click():
+                return False, None, ""
+            # Pump the synchronous browser event loop so popup/download callbacks run.
+            wait_ms = min(self.pdf_timeout_ms, 4000)
+            for _ in range(0, wait_ms, 200):
+                if downloads or popups:
+                    break
+                page.wait_for_timeout(200)
+            if popups and not downloads:
+                tab = popups[0]
+                page.wait_for_timeout(800)
+                if not downloads and not tab.is_closed():
+                    self._event(result, "pdf_popup", urlparse(tab.url).hostname or "")
+                    challenged = self._is_challenge_page(tab)
+                    if challenged:
+                        self._event(result, "pdf_popup_challenge", urlparse(tab.url).hostname or "")
+                        tab.bring_to_front()
+                        if not self._wait_for_challenge(tab, result):
+                            result.reason = result.reason or "challenge_or_viewer_timeout"
+                            return True, None, ""
+                        page.wait_for_timeout(800)
+                    if not downloads and not tab.is_closed():
+                        if error := self._publisher_error(tab):
+                            result.reason = error
+                            return True, None, ""
+                        host = urlparse(tab.url).hostname or ""
+                        if self.profile.name.lower() == "elsevier" and any(
+                            host == d or host.endswith("." + d) for d in ("sciencedirect.com", "sciencedirectassets.com")
+                        ):
+                            if self._is_challenge_page(tab):
+                                result.reason = "challenge_or_viewer_timeout"
+                                self._event(result, "pdf_popup_challenge_returned", host)
+                                return True, None, ""
+                            if self._pdf_viewer_ready(tab):
+                                # Chromium can expose application/pdf while its native
+                                # viewer still shows an empty canvas without a toolbar.
+                                self._wait_in_browser(tab, 4)
+                                body, url = self._capture_pdf_viewer_download(tab, result)
+                            elif challenged:
+                                # Do not navigate the parent or replay a signed request
+                                # when the file page has not finished verification.
+                                result.reason = "challenge_or_viewer_timeout"
+                                self._event(result, "pdf_popup_unresolved", host)
+                                return True, None, ""
+                            else:
+                                body, url = self._fetch_page_state_pdf(tab, doi=result.doi)
+                            if body:
+                                self._event(result, "pdf_popup_captured", "ScienceDirect")
+                                tab.close()
+                                return True, body, url
+                            if challenged and not downloads:
+                                result.reason = "pdf_viewer_download_failed"
+                                return True, None, ""
+            if self.profile.name.lower() == "wiley" and not downloads:
+                for _ in range(wait_ms, self.pdf_timeout_ms, 200):
+                    page.wait_for_timeout(200)
+                    if downloads:
+                        break
+            if downloads:
+                path = downloads[0].path()
+                if path:
+                    body = Path(path).read_bytes()
+                    if is_plausible_pdf_bytes(body):
+                        self._event(result, "pdf_viewer_download_captured", self.profile.name)
+                        return True, body, page.url
+            return True, None, ""
+        finally:
+            for owner, event, callback in [(page, "popup", opened), (page, "download", downloaded)] + [
+                (tab, "download", downloaded) for tab in popups
+            ]:
+                try:
+                    owner.remove_listener(event, callback)
+                except Exception:
+                    pass
+
+    def _download_wiley_reader(self, page: Any, result: DownloadResult) -> tuple[bytes | None, str]:
+        """An enabled Download control opens a format menu; only the PDF is requested."""
+        text = self._body_text(page, 5_000).lower()
+        if "downloading and printing are disabled" in text or "get full access" in text:
+            result.reason = "sso_required"
+            return None, ""
+        try:
+            button = page.get_by_role("button", name="Download", exact=True).first
+            button.click(timeout=5_000)
+            self._event(result, "wiley_download_menu", "Download")
+            choices = page.locator("a.download.list-button:visible")
+            choices.first.wait_for(state="visible", timeout=4_000)
+            pdf = [link for link in choices.all() if re.match(r"^\s*PDF\b", link.inner_text(), re.I)]
+            if len(pdf) != 1:
+                return None, ""
+
+            def choose_pdf() -> bool:
+                pdf[0].click(timeout=min(15_000, self.pdf_timeout_ms), no_wait_after=True)
+                self._event(result, "wiley_download_format", "PDF")
+                return True
+
+            _, body, url = self._capture_pdf_click(page, result, choose_pdf)
+            if body:
+                return body, url
+        except Exception as exc:
+            self._event(result, "pdf_viewer_download_error", type(exc).__name__)
+        return None, ""
 
     def _wiley_institution_login_visible(self, page: Any) -> bool:
         if self.profile.name.lower() != "wiley":
@@ -2369,7 +2825,6 @@ class PublisherBatchDownloader:
                 """
                 (options) => {
                   const doi = (options && options.doi || '').toLowerCase();
-                  const encodedDoi = encodeURIComponent(doi);
                   const norm = (value) => (value || '').toString().replace(/\\s+/g, ' ').trim();
                   const visible = (el) => {
                     const rect = el.getBoundingClientRect();
@@ -2392,12 +2847,18 @@ class PublisherBatchDownloader:
                       const haystack = `${lowerText} ${lowerHref} ${el.className || ''} ${el.id || ''}`.toLowerCase();
                       if (haystack.includes('reference') || haystack.includes('citation') || haystack.includes('supporting information')) return null;
                       if (haystack.includes('download references')) return null;
-                      const recordHref = doi && (lowerHref.includes(doi) || lowerHref.includes(encodedDoi));
+                      let recordHref = false;
+                      try {
+                        const url = new URL(href);
+                        const path = decodeURIComponent(url.pathname).toLowerCase();
+                        recordHref = (url.hostname === 'wiley.com' || url.hostname.endsWith('.wiley.com'))
+                          && ['pdfdirect','pdf','epdf'].some(k => path === '/doi/' + k + '/' + doi);
+                      } catch {}
+                      if (href && !recordHref) return null;
                       const pdfHref = lowerHref.includes('/doi/pdfdirect/')
                         || lowerHref.includes('/doi/pdf/')
                         || lowerHref.includes('/doi/epdf/');
                       const pdfText = /^pdf$/i.test(text) || /^download pdf$/i.test(text) || /\\bdownload pdf\\b/i.test(text);
-                      if (href && pdfHref && !recordHref) return null;
                       if (!pdfHref && !pdfText) return null;
                       const rightRailPenalty = rect.left > Math.max(900, window.innerWidth * 0.70) ? 120 : 0;
                       let score = 1;
@@ -2445,8 +2906,7 @@ class PublisherBatchDownloader:
             if self._click_acs_current_doi_pdf_entry(page, result, doi):
                 return True
         if doi and self.profile.name.lower() == "wiley":
-            if self._click_wiley_pdf_entry(page, result, doi):
-                return True
+            return self._click_wiley_pdf_entry(page, result, doi)
 
         selectors = (
             "a.xpl-btn-pdf",
@@ -2867,6 +3327,17 @@ class PublisherBatchDownloader:
         mouse = getattr(page, "mouse", None)
         if expect_download is None or mouse is None or not hasattr(mouse, "click"):
             return None, ""
+        # The publisher can return an HTML error at a PDF-looking URL.
+        # Only use native toolbar coordinates on an actual PDF document.
+        if not self._pdf_viewer_ready(page):
+            return None, ""
+        if hasattr(page, "wait_for_load_state"):
+            try:
+                page.wait_for_load_state("load", timeout=min(12000, self.pdf_timeout_ms))
+            except Exception:
+                pass
+            if not self._pdf_viewer_ready(page):
+                return None, ""
         try:
             size = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
         except Exception:
@@ -2910,8 +3381,10 @@ class PublisherBatchDownloader:
         viewer_download_attempted = False
         while time.time() < deadline:
             if self._is_challenge_page(page):
-                if not self._wait_for_challenge_with_deadline(page, result, deadline):
+                if not self._wait_for_challenge_with_deadline(page, result, time.time() + self.login_timeout_sec):
+                    result.reason = result.reason or "challenge_or_viewer_timeout"
                     return None, str(getattr(page, "url", "") or "")
+                deadline = time.time() + timeout_sec
                 attempted.clear()
                 viewer_download_attempted = False
                 continue
@@ -2970,18 +3443,32 @@ class PublisherBatchDownloader:
             return self._wait_for_challenge(page, result, deadline=deadline)
         return self._wait_for_challenge(page, result)
 
+    @staticmethod
+    def _publisher_get(url: str, page: Any, **kwargs: Any) -> requests.Response:
+        # Match the active browser on redirects too. A global proxy or a
+        # Windows system proxy must not move the file to a different route.
+        if getattr(getattr(page, "context", None), "_instsci_publisher_network", "") == "direct":
+            with requests.Session() as session:
+                session.trust_env = False
+                return session.get(url, **kwargs)
+        return requests.get(url, **kwargs)
+
     def _fetch_pdf_url(self, url: str, *, page: Any | None = None) -> tuple[bytes | None, str]:
         headers = self._pdf_request_headers(url, page)
         try:
-            resp = requests.get(
-                url,
+            resp = self._publisher_get(
+                url, page,
                 headers=headers,
                 timeout=(10, 60),
                 allow_redirects=True,
             )
+            if getattr(resp, "status_code", None) == 429:
+                raise _RateLimited(cooldowns.retry_after(resp))
             body = resp.content
             if is_plausible_pdf_bytes(body):
                 return body, resp.url
+        except _RateLimited:
+            raise
         except Exception:
             return None, url
         return None, resp.url
@@ -3284,8 +3771,8 @@ class PublisherBatchDownloader:
     def _fetch_supplementary_url(self, url: str, *, page: Any | None = None) -> tuple[bytes | None, str, str]:
         headers = self._pdf_request_headers(url, page)
         try:
-            resp = requests.get(
-                url,
+            resp = self._publisher_get(
+                url, page,
                 headers=headers,
                 timeout=(10, 60),
                 allow_redirects=True,
@@ -3586,17 +4073,16 @@ class PublisherBatchDownloader:
     def _is_record_pdf_url(self, url: str, doi: str) -> bool:
         if not doi or self.profile.name.lower() != "wiley":
             return True
-        if self._url_matches_record(url, doi):
-            return True
-        host = (urlparse(str(url or "")).netloc or "").lower()
-        if self.profile.base_domains and not any(host == domain or host.endswith(f".{domain}") for domain in self.profile.base_domains):
-            return False
-        return False
+        return belongs_to_current_article(self.profile, url, doi=doi)
 
     def _return_to_record_article_if_needed(self, page: Any, result: DownloadResult, doi: str) -> bool:
-        if self.profile.name.lower() != "aps":
-            return False
         current_url = str(getattr(page, "url", "") or "")
+        if self.profile.name.lower() == "ieee":
+            # IEEE may land on its portal after SSO, without the requested document.
+            if self._is_success_article_url(current_url) or not self._has_publisher_institution_session(page):
+                return False
+        elif self.profile.name.lower() != "aps":
+            return False
         if not current_url or self._url_matches_record(current_url, doi):
             return False
         host = (urlparse(current_url).netloc or "").lower()
@@ -3606,7 +4092,9 @@ class PublisherBatchDownloader:
             page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
             self._event(result, "record_article_return", result.article_url)
             time.sleep(3)
-            self._wait_for_challenge(page, result)
+            if not self._wait_for_challenge(page, result):
+                result.reason = result.reason or "challenge_or_viewer_timeout"
+                return False
             self._dismiss_cookie_banners(page, result)
             return True
         except Exception as exc:
@@ -3629,41 +4117,90 @@ class PublisherBatchDownloader:
         budget_sec = max(0.0, end_at - started_at)
         max_checks = max(1, int(math.ceil(budget_sec / wait_interval_sec))) if budget_sec else 1
         waited = False
+        file_host = (urlparse(str(getattr(page, "url", ""))).hostname or "").endswith(".sciencedirectassets.com")
+        reloads: set[float] = set()
+        previous_stage = self.control.data["stage"] if self.control else ""
+        file_challenge = file_host or previous_stage == "file" or any(
+            e.get("state") == "pdf_popup_challenge" for e in result.events
+        )
         for index in range(max_checks):
+            if self._page_closed(page):
+                result.reason = "browser_disconnected"
+                return False
             if self._is_challenge_page(page):
                 if not waited:
-                    self._event(result, "challenge_manual_wait", "complete verification in visible browser")
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+                    stage = "PDF file" if file_host else "page"
+                    self._event(result, "challenge_manual_wait", f"complete verification in visible browser ({stage})")
                     self._notify_manual_challenge(page, result)
                 waited = True
+                result.waiting_stage = "file_challenge" if file_challenge else "article_challenge"
                 result.state = "challenge_or_viewer_timeout"
+                # Count distinct page reloads, not repeated observations of the
+                # same prompt. Never inspect or click inside the verification UI.
+                try:
+                    stamp = page.evaluate("""() =>
+                        performance.getEntriesByType('navigation')[0]?.type === 'reload'
+                            ? performance.timeOrigin : null""")
+                except Exception:
+                    stamp = None
+                if type(stamp) in (int, float):
+                    reloads.add(stamp)
+                if len(reloads) >= 2:
+                    result.reason = "challenge_or_viewer_timeout"
+                    self._event(result, "challenge_reload_loop", "PDF file" if file_host else "article")
+                    return False
                 self._event(result, "challenge_wait", str(index + 1))
                 remaining = max(0.0, end_at - time.time())
                 if remaining <= 0:
                     break
-                # Some WAF pages restart if browser automation polls them too aggressively.
-                time.sleep(min(wait_interval_sec, remaining))
+                # Keep the tab responsive during the quiet interval without reloading it.
+                interval = min(wait_interval_sec, remaining)
+                if self.control:
+                    # Pump the browser as usual. Only read local commands here,
+                    # without querying or reloading the verification widget.
+                    while interval > 0:
+                        reason, paused = self.control.poll(page, result.waiting_stage)
+                        end_at += paused
+                        if reason:
+                            result.reason = reason
+                            return False
+                        self._wait_in_browser(page, min(1, interval))
+                        interval -= 1
+                else:
+                    self._wait_in_browser(page, interval)
                 continue
             if waited:
-                self._event(result, "challenge_resolved", getattr(page, "url", ""))
+                if self.control:
+                    self.control.stage(previous_stage)
+                self._event(result, "challenge_resolved", "PDF file" if file_host else "page")
             return True
         cleared = not self._is_challenge_page(page)
         if cleared and waited:
-            self._event(result, "challenge_resolved", getattr(page, "url", ""))
+            if self.control:
+                self.control.stage(previous_stage)
+            self._event(result, "challenge_resolved", "PDF file" if file_host else "page")
         return cleared
 
     def _notify_manual_challenge(self, page: Any, result: DownloadResult) -> bool:
         now = time.monotonic()
-        if now - self._manual_challenge_alert_last_at < 300:
-            return False
-        self._manual_challenge_alert_last_at = now
         host = urlparse(str(getattr(page, "url", "") or "")).hostname or self.profile.name
+        last = self._manual_challenge_alerts.get(host)
+        if last is not None and now - last < 300:
+            return False
+        self._manual_challenge_alerts[host] = now
+        stage = "PDF 文件页" if host.endswith(".sciencedirectassets.com") else "当前页面"
+        from .browser_backend import resolve_backend
+
+        backend = resolve_backend(self.config)
+        browser = {"ego-lite": "EGO Lite (ego)", "patchright": "Chrome / Chromium"}.get(backend, backend)
         message = (
-            f"{self.profile.name} \u51fa\u73b0 Cloudflare/CAPTCHA/\u771f\u4eba\u9a8c\u8bc1\uff0c"
-            "\u9700\u8981\u4eba\u5de5\u5904\u7406\u3002\n\n"
-            f"DOI: {result.doi or 'unknown'}\n"
-            f"\u7ad9\u70b9: {host}\n\n"
-            "\u8bf7\u5728\u53ef\u89c1 browser \u7a97\u53e3\u4e2d\u5b8c\u6210\u9a8c\u8bc1\uff1b"
-            "\u5b8c\u6210\u540e\u4e0d\u8981\u5173\u95ed\u6d4f\u89c8\u5668\uff0cInstSci \u4f1a\u7ee7\u7eed\u3002"
+            f"{self.profile.name} 的{stage}需要人工验证。\n\n"
+            f"浏览器: {browser}\n站点: {host}\nDOI: {result.doi or 'unknown'}\n\n"
+            "请在对应窗口完成验证并保持标签页打开。找不到窗口时，可用 Alt+Tab 切换。"
         )
         if show_desktop_alert("InstSci \u9700\u8981\u4eba\u5de5\u9a8c\u8bc1", message):
             self._event(result, "desktop_alert", "manual_challenge")
@@ -3706,6 +4243,16 @@ class PublisherBatchDownloader:
             return True
         if any(marker.lower() in title for marker in self.profile.auth_title_markers):
             return True
+        if self.profile.name.lower() == "science" and self._is_success_article_url(url):
+            if "brought to you by" in text:
+                return False
+            if any(marker in text for marker in ("check access", "log in to view the full text", "purchase digital access")):
+                return True
+        if self.profile.name.lower() == "wiley" and self._is_success_article_url(url):
+            if "downloading and printing are disabled" in text or "get full access" in text:
+                return True
+            if self._wiley_full_access(page):
+                return False
         if self._elsevier_has_full_text_access(text):
             return False
         if self._elsevier_has_configured_institution_access_entry(text):
@@ -3751,7 +4298,12 @@ class PublisherBatchDownloader:
         return any(marker in text for marker in self.profile.sso_text_markers)
 
     def _article_access_available(self, page: Any) -> bool:
-        return self._is_success_article_url(getattr(page, "url", "")) and not self._looks_logged_out(page)
+        return (
+            self._is_success_article_url(getattr(page, "url", ""))
+            and not self._is_challenge_page(page)
+            and not self._publisher_error(page)
+            and not self._looks_logged_out(page)
+        )
 
     def _elsevier_has_full_text_access(self, text: str) -> bool:
         if self.profile.name.lower() != "elsevier":
@@ -3778,10 +4330,11 @@ class PublisherBatchDownloader:
         if self.profile.base_domains and not any(host == domain or host.endswith(f".{domain}") for domain in self.profile.base_domains):
             return False
         text = self._body_text(page, 5_000).lower()
-        return (
-            "brought to you by" in text
-            or self._text_mentions_configured_institution(text)
-        )
+        if "brought to you by" in text:
+            return True
+        if any(word in text for word in ("access through", "search for your institution", "add or change institution")):
+            return False
+        return self._text_mentions_configured_institution(text)
 
     def _text_mentions_configured_institution(self, text: str) -> bool:
         lower = str(text or "").lower()
@@ -3820,19 +4373,22 @@ class PublisherBatchDownloader:
     def _write_diagnostic(self, page: Any, result: DownloadResult, run_dir: Path) -> None:
         diag_dir = run_dir / "diagnostics" / safe_name(result.doi)
         diag_dir.mkdir(parents=True, exist_ok=True)
-        result.final_url = getattr(page, "url", result.final_url)
+        auth_page = self._is_human_login_page(page)
+        url = getattr(page, "url", result.final_url)
+        result.final_url = urlparse(url)._replace(query="", fragment="").geturl() if auth_page else url
         result.title = self._title(page)
         packet = {
             **asdict(result),
             "publisher": self.profile.name,
-            "browser_profile_dir": str(Path(self.config.chrome_profile_dir)),
-            "body_excerpt": self._body_text(page, 2_000),
+            "browser_profile_dir": self._browser_profile_dir,
+            "body_excerpt": "" if auth_page else self._body_text(page, 2_000),
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
         packet_path = diag_dir / "diagnostic.json"
         packet_path.write_text(json.dumps(packet, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
-            page.screenshot(path=str(diag_dir / "screenshot.png"), full_page=True)
+            if not auth_page:
+                page.screenshot(path=str(diag_dir / "screenshot.png"), full_page=True)
         except Exception:
             pass
         result.diagnostic_path = str(packet_path)
@@ -3842,17 +4398,19 @@ class PublisherBatchDownloader:
         summary = {
             "count": len(results),
             "success": sum(1 for result in results if result.status == "success"),
+            "unverified": sum(1 for result in results if result.status == "unverified"),
             "partial": sum(1 for result in results if result.status == "partial"),
             "failed": sum(1 for result in results if result.status == "failed"),
             "results": [asdict(result) for result in results],
         }
-        path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(path, summary)
 
     @staticmethod
     def _count_results(results: list[DownloadResult]) -> dict[str, int]:
         return {
             "count": len(results),
             "success": sum(1 for result in results if result.status == "success"),
+            "unverified": sum(1 for result in results if result.status == "unverified"),
             "failed": sum(1 for result in results if result.status == "failed"),
         }
 
@@ -3910,7 +4468,8 @@ class PublisherBatchDownloader:
         supplementary_root = complete_dir / "supplementary"
         pdf_dir.mkdir(parents=True, exist_ok=True)
         missing_reasons = missing_reasons or {}
-        result_by_doi = {result.doi.lower(): result for result in results if result.ok}
+        missing_reasons.update({r.doi.lower(): r.reason for r in results if not r.ok})
+        result_by_doi = {r.doi.lower(): r for r in results}
         manifest: list[dict[str, Any]] = []
 
         for record in records:
@@ -3919,6 +4478,20 @@ class PublisherBatchDownloader:
                 "doi": record.doi,
                 "published": record.published,
                 "title": record.title,
+                "authors": record.authors,
+                "journal": record.journal,
+                "source_ids": record.source_ids,
+                "publisher": self.profile.name,
+                "article_title": result.title if result and not record.title and result.pdf_path else "",
+                "network": result.network if result else "",
+                "access_signal": result.access_signal if result else "",
+                "sso_attempted": bool(result and result.sso_attempted),
+                "waiting_stage": result.waiting_stage if result else "",
+                "recovered": bool(result and result.state == "recovered"),
+                "verification": "",
+                "version": "unknown",
+                "corroboration": [],
+                "file_sha256": "",
                 "status": "missing",
                 "reason": missing_reasons.get(record.doi.lower(), ""),
                 "pdf_path": "",
@@ -3928,18 +4501,31 @@ class PublisherBatchDownloader:
                 "supplementary_count": 0,
                 "supplementary_paths": [],
             }
-            if result and result.pdf_path:
+            if result and (result.ok or result.status == "unverified") and result.pdf_path:
                 src = Path(result.pdf_path)
-                dst = pdf_dir / src.name
-                if src.exists():
-                    dst.write_bytes(src.read_bytes())
-                    text = pdf_extractor.extract_text(dst)
-                    verified_match = self._text_matches_record(text, record, fallback_title=result.title)
+                if src.is_file():
+                    data = src.read_bytes()
+                    text = pdf_extractor.extract_from_bytes(data)
+                    identity = self._document_check(text, record, fallback_title=result.title, data=data)
+                    if result.state == "retained_review":
+                        identity = Identity(False, result.reason, result.version)
+                    digest = hashlib.sha256(data).hexdigest()
+                    if result.file_sha256 and result.file_sha256 != digest:
+                        identity = Identity(False, "file_changed")
+                    verified_match = identity.verified
+                    dest = pdf_dir if verified_match else complete_dir / "review"
+                    dst = dest / f"{safe_name(record.doi)}.pdf"
+                    if src.resolve() != dst.resolve():
+                        atomic_write(dst, data)
                     item.update(
                         {
                             "status": "success" if verified_match else "unverified",
-                            "reason": result.reason,
-                            "pdf_path": str(dst),
+                            "reason": "" if verified_match else identity.reason,
+                            "verification": identity.reason,
+                            "version": identity.version,
+                            "corroboration": list(identity.corroboration),
+                            "file_sha256": digest,
+                            "pdf_path": str(dst.resolve()),
                             "size_bytes": dst.stat().st_size,
                             "text_length": len(text or ""),
                             "verified_match": verified_match,
@@ -3954,8 +4540,8 @@ class PublisherBatchDownloader:
                     supplementary_dst_dir = supplementary_root / safe_name(record.doi)
                     supplementary_dst_dir.mkdir(parents=True, exist_ok=True)
                     supplementary_dst = supplementary_dst_dir / supplementary_src.name
-                    supplementary_dst.write_bytes(supplementary_src.read_bytes())
-                    supplementary_paths.append(str(supplementary_dst))
+                    atomic_write(supplementary_dst, supplementary_src.read_bytes())
+                    supplementary_paths.append(str(supplementary_dst.resolve()))
                 item["supplementary_count"] = len(supplementary_paths)
                 item["supplementary_paths"] = supplementary_paths
                 if self.supplementary_only and supplementary_paths and not item["pdf_path"]:
@@ -3968,63 +4554,24 @@ class PublisherBatchDownloader:
                     )
             manifest.append(item)
 
-        complete_dir.mkdir(parents=True, exist_ok=True)
-        (complete_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        summary = write_manifest(complete_dir, manifest, supplementary_only=self.supplementary_only)
+        summary["challenge_reload_loop"] = any(
+            event.get("state") == "challenge_reload_loop" for r in results for event in r.events
         )
-        with (complete_dir / "manifest.csv").open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(manifest[0].keys()) if manifest else [])
-            writer.writeheader()
-            writer.writerows(manifest)
+        return summary
 
-        return {
-            "count": len(manifest),
-            "success": sum(1 for item in manifest if item["status"] == "success"),
-            "missing": sum(1 for item in manifest if item["status"] == "missing"),
-            "unverified": sum(1 for item in manifest if item["status"] == "unverified"),
-            "verified_match": sum(1 for item in manifest if item["verified_match"]),
-            "supplementary_count": sum(int(item.get("supplementary_count") or 0) for item in manifest),
-            "pdf_dir": str(pdf_dir),
-            "manifest": str(complete_dir / "manifest.csv"),
-        }
+    @staticmethod
+    def _document_check(text: str, record: PaperRecord, fallback_title: str = "", *, data: bytes | None = None) -> Identity:
+        if data is not None and not has_pdf_envelope(data):
+            return Identity(False, "incomplete_pdf")
+        return identify_document(
+            text, record.doi, record.title, fallback_title=fallback_title,
+            authors=record.authors, journal=record.journal, published=record.published,
+        )
 
     @staticmethod
     def _text_matches_record(text: str, record: PaperRecord, fallback_title: str = "") -> bool:
-        lower = (text or "").lower()
-        head = re.sub(r"\s+", " ", lower[:5_000]).strip()
-        if any(marker in head for marker in NON_ARTICLE_PDF_MARKERS):
-            return False
-        doi = record.doi.lower()
-        if doi and doi in lower:
-            return True
-        title_source = record.title.strip()
-        if not title_source and fallback_title:
-            title_source = re.split(r"\s+\|\s+|\s+-\s+", fallback_title.strip(), maxsplit=1)[0]
-            if title_source.lower().startswith("loading "):
-                title_source = ""
-        stop_words = {
-            "article",
-            "journal",
-            "journals",
-            "research",
-            "science",
-            "sciencedirect",
-            "annual",
-            "reviews",
-            "loading",
-            "https",
-            "content",
-        }
-        title_words = [
-            word.lower()
-            for word in re.findall(r"[A-Za-z0-9]{5,}", title_source)[:10]
-            if word.lower() not in stop_words
-        ]
-        required_title_hits = min(3, len(title_words))
-        if required_title_hits == 0:
-            return False
-        return sum(1 for word in title_words if word in lower) >= required_title_hits
+        return PublisherBatchDownloader._document_check(text, record, fallback_title).verified
 
 
 class ACSCloakBatchDownloader(PublisherBatchDownloader):

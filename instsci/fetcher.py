@@ -464,39 +464,15 @@ class PaperFetcher:
 
     @staticmethod
     def _oa_text_matches(text: str, paper: Paper) -> bool:
-        from .publisher_batch import NON_ARTICLE_PDF_MARKERS
+        from .document_identity import identify_document
 
-        # ponytail: inspect the first 5,000 characters/30 lines; add layout-aware
-        # extraction if valid repository copies regularly lack header identity.
-        head = re.split(
-            r"(?im)^\s*(?:references|bibliography|literature cited)\s*[:\d.]*\s*$",
-            (text or "")[:5000], maxsplit=1,
-        )[0]
-        if any(marker in re.sub(r"\s+", " ", head.lower()) for marker in NON_ARTICLE_PDF_MARKERS):
-            return False
-        first_doi = re.search(r"10\.\d{4,9}/[^\s<>\"{}]+", head, re.I)
-        if first_doi and first_doi.group().rstrip(".,;)").lower() == paper.doi.lower():
-            return True
-        # Match the complete title on its own (possibly wrapped) header lines.
-        title_words = re.findall(r"\w+", paper.title.casefold())
-        if len(title_words) < 3:
-            return False
-        lines = head.splitlines()[:30]
-        for start in range(len(lines)):
-            words = []
-            for line in lines[start:start + 4]:
-                words.extend(re.findall(r"\w+", line.casefold()))
-                if words == title_words:
-                    return True
-                if len(words) >= len(title_words):
-                    break
-        return False
+        return identify_document(text, paper.doi, paper.title).verified
 
     def _apply_oa_pdf(self, data: bytes, paper: Paper, *, verify_identity: bool) -> bool:
         if not is_plausible_pdf_bytes(data):
             return False
         text = pdf_extractor.extract_from_bytes(data)
-        if verify_identity and not self._oa_text_matches(text, paper):
+        if (verify_identity or paper.doi) and not self._oa_text_matches(text, paper):
             return False
         paper.full_text = text
         pdf_path = self._save_pdf(paper.doi, data)
@@ -628,6 +604,7 @@ class PaperFetcher:
                 for entry in manifest
                 if str(entry.get("doi", "")).lower() == doi.lower()
                 and entry.get("status") == "success"
+                and entry.get("verified_match") is True
                 and entry.get("pdf_path")
             ),
             None,

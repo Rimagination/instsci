@@ -83,7 +83,8 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         self.assertEqual(policy["default_mode"], "auto")
         self.assertNotEqual(policy["default_identity"], "webvpn")
         self.assertEqual(policy["preferred_off_campus_access"], "shibboleth_or_openathens")
-        self.assertTrue(policy["subscription_institution"]["required_for_closed_access"])
+        self.assertFalse(policy["subscription_institution"]["required_for_closed_access"])
+        self.assertTrue(policy["subscription_institution"]["required_for_sso"])
         self.assertEqual(policy["subscription_institution"]["hardcoded_default"], "")
         self.assertEqual(
             policy["subscription_institution"]["resolution_order"][:4],
@@ -142,7 +143,7 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("Default mode: auto", result.output)
         self.assertIn("Default identity: publisher_broker", result.output)
-        self.assertIn("Subscription institution: required", result.output)
+        self.assertIn("Subscription institution: optional for campus access", result.output)
         self.assertIn("Preferred off-campus access: shibboleth_or_openathens", result.output)
         self.assertIn("WebVPN is optional", result.output)
         self.assertIn("visible_browser", result.output)

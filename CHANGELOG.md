@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Prefer EGO Lite on Windows and macOS. Keep explicit browser choices, compatible live sessions and managed direct connections for campus access.
+- Run mixed publisher lists in one visible session. Track individual DOI checkpoints and verify files again when resuming.
+- Share article identity checks across browser and OA paths. Separate uncertain documents from verified PDFs.
+- Add a local dashboard, manual handoff controls, network diagnostics and read-only MCP progress.
+- Import RIS, JSON and ScanSci queues. Add optional XLSX and BibTeX readers. Exchange item lists and attachment preview inputs with EasyZot offline.
+
 ## 0.3.0
 
 - Added a unified browser backend layer (`instsci/browser_backend.py`):

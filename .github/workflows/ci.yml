@@ -26,7 +26,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[cloakbrowser]"
+          python -m pip install -e ".[cloakbrowser,lists]" pytest
 
       - name: Run tests
-        run: pytest tests -q --ignore=tests/test_publisher_live_smoke.py
+        run: python -m pytest tests -q --ignore=tests/test_publisher_live_smoke.py

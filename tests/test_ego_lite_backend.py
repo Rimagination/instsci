@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -37,7 +38,8 @@ class _FakeChromium:
         self.browser = browser
         self.url = ""
 
-    def connect_over_cdp(self, url):
+    def connect_over_cdp(self, url, *, timeout):
+        assert 0 < timeout <= 30_000
         self.url = url
         return self.browser
 
@@ -78,6 +80,11 @@ class _FakeProcess:
 
     def poll(self):
         return None
+
+    def wait(self, timeout):
+        if not self.terminated:
+            raise subprocess.TimeoutExpired("ego", timeout)
+        return 0
 
     def terminate(self):
         self.terminated = True
@@ -156,7 +163,7 @@ def test_missing_ego_lite_gives_actionable_error(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_backend, "_ego_lite_executable", lambda config=None: "")
     monkeypatch.setattr(browser_backend, "_probe_cdp", lambda *args, **kwargs: False)
 
-    with pytest.raises(browser_backend.BrowserBackendUnavailable, match="remote-debugging-port"):
+    with pytest.raises(browser_backend.BrowserBackendUnavailable, match="Install EGO Lite"):
         browser_backend.launch(config=cfg)
 
 
@@ -164,18 +171,18 @@ def test_auto_launch_starts_ego_lite_and_connects(tmp_path, monkeypatch):
     cfg = _config(
         tmp_path,
         ego_lite_cdp_url="",
-        ego_lite_executable="ego-browser",
+        ego_lite_executable="ego.exe",
         ego_lite_auto_launch=True,
         ego_lite_user_data_dir=str(tmp_path / "ego-profile"),
     )
     monkeypatch.setattr(browser_backend.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(browser_backend, "_ego_lite_executable", lambda config=None: "ego-browser")
+    monkeypatch.setattr(browser_backend, "_ego_lite_executable", lambda config=None: "ego.exe")
 
-    probe_calls = {"n": 0}
+    probes = []
 
     def probe(url, timeout=1.5):
-        probe_calls["n"] += 1
-        return probe_calls["n"] > 2  # two default-port probes, then the launched port
+        probes.append(url)
+        return True
 
     monkeypatch.setattr(browser_backend, "_probe_cdp", probe)
 
@@ -201,8 +208,11 @@ def test_auto_launch_starts_ego_lite_and_connects(tmp_path, monkeypatch):
     assert driver is pw
     assert connected is browser
     assert launched is process
-    assert url == "http://127.0.0.1:9351"
-    assert commands and "--remote-debugging-port=9351" in commands[0]
+    assert probes == [url] == [pw.chromium.url]
+    assert url.startswith("http://127.0.0.1:")
+    port = int(url.rsplit(":", 1)[1])
+    assert port > 0 and f"--remote-debugging-port={port}" in commands[0]
+    assert not list((tmp_path / "ego-profile").iterdir())
     assert f"--user-data-dir={tmp_path / 'ego-profile'}" in commands[0]
 
     browser_backend._release_ego_lite(driver, launched)

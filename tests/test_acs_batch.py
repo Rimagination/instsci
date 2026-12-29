@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+
+from tests.sample_documents import article_bytes
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -596,13 +598,26 @@ class ACSBatchTests(unittest.TestCase):
         self.assertEqual(profile.institution_result_selectors, ())
 
     def test_wiley_clicks_read_full_text_entry(self):
+        clicked = []
+
+        class Link:
+            def __init__(self, href):
+                self.href = href
+
+            def get_attribute(self, name):
+                return self.href
+
+            def click(self, **kwargs):
+                clicked.append(self.href)
+
         class FakePage:
-            def evaluate(self, _script):
-                return {
-                    "selector": "wiley-read-full-text",
-                    "text": "Read the full text",
-                    "href": "https://onlinelibrary.wiley.com/doi/full/10.1002/ldr.5372",
-                }
+            url = "https://onlinelibrary.wiley.com/doi/10.1002/ldr.5372"
+
+            def locator(self, selector):
+                return self
+
+            def all(self):
+                return [Link("/doi/full/10.1002/ldr.53720"), Link("/doi/full/10.1002/ldr.5372")]
 
         cfg = Config(
             output_dir="out",
@@ -615,6 +630,7 @@ class ACSBatchTests(unittest.TestCase):
         result = DownloadResult(doi="10.1002/ldr.5372", status="failed")
 
         self.assertTrue(downloader._click_wiley_read_full_text_entry(FakePage(), result))
+        self.assertEqual(clicked, ["/doi/full/10.1002/ldr.5372"])
         self.assertEqual(result.events[-1]["state"], "wiley_read_full_text_clicked")
         self.assertIn("Read the full text", result.events[-1]["detail"])
 
@@ -2363,7 +2379,7 @@ class ACSBatchTests(unittest.TestCase):
         downloader = PublisherBatchDownloader(cfg, profile=ELSEVIER_PROFILE)
         downloader._ensure_login = lambda _page, _result: False  # type: ignore[method-assign]
         downloader._capture_pdf = lambda _page, _doi, _result: (  # type: ignore[method-assign]
-            b"%PDF-" + b"0" * MIN_PDF_BYTES,
+            article_bytes("10.1016/j.watres.2024.121507"),
             "https://www.sciencedirect.com/science/article/pii/S0043135424004093/pdfft",
         )
         record = PaperRecord(doi="10.1016/j.watres.2024.121507")
@@ -2423,7 +2439,7 @@ class ACSBatchTests(unittest.TestCase):
             if len(captures) == 1:
                 page.body_text = "PDF Authorization Required Log in with username/password provided by your institution"
                 return None, ""
-            return b"%PDF-" + b"0" * MIN_PDF_BYTES, "https://journals.aps.org/prl/pdf/10.1103/PhysRevLett.128.161102"
+            return article_bytes("10.1103/PhysRevLett.128.161102"), "https://journals.aps.org/prl/pdf/10.1103/PhysRevLett.128.161102"
 
         def fake_complete_login(page, _result):
             page.body_text = "Article abstract PDF"
@@ -4033,6 +4049,9 @@ class ACSBatchTests(unittest.TestCase):
                     self.listeners = {}
                     self.viewer_clicks = 0
 
+                def wait_for_timeout(self, _ms):
+                    pass
+
                 def on(self, event, callback):
                     self.listeners[event] = callback
 
@@ -4125,6 +4144,9 @@ class ACSBatchTests(unittest.TestCase):
                     self.listeners = {}
                     self.mouse = FakeMouse()
 
+                def wait_for_timeout(self, _ms):
+                    pass
+
                 def on(self, event, callback):
                     self.listeners[event] = callback
 
@@ -4134,6 +4156,8 @@ class ACSBatchTests(unittest.TestCase):
                 def evaluate(self, script, arg=None):
                     if isinstance(arg, dict) and "pdf-viewer-download" in script:
                         return None
+                    if "document.contentType" in script:
+                        return self.url == signed_url
                     if script.startswith("() => ({width:"):
                         return {"width": 1919, "height": 960}
                     if isinstance(arg, dict):
@@ -4553,7 +4577,7 @@ class ACSBatchTests(unittest.TestCase):
             pdf_dir = base / "retry" / "pdfs"
             pdf_dir.mkdir(parents=True)
             pdf = pdf_dir / "10.1021_acs.est.test.pdf"
-            pdf.write_bytes(b"%PDF- fake enough for manifest copy")
+            pdf.write_bytes(article_bytes("10.1021/acs.est.test"))
 
             cfg = Config(
                 output_dir=str(base / "out"),
@@ -4564,10 +4588,6 @@ class ACSBatchTests(unittest.TestCase):
             )
             downloader = ACSCloakBatchDownloader(cfg)
 
-            def fake_match(text, record, **_kwargs):
-                return record.doi == "10.1021/acs.est.test"
-
-            downloader._text_matches_record = fake_match  # type: ignore[method-assign]
             records = [PaperRecord(doi="10.1021/acs.est.test", title="A Test Paper")]
             results = [
                 DownloadResult(
@@ -4601,7 +4621,6 @@ class ACSBatchTests(unittest.TestCase):
                 carsi_cookie_dir=str(base / "carsi"),
             )
             downloader = PublisherBatchDownloader(cfg, profile=WILEY_PROFILE)
-            downloader._text_matches_record = lambda _text, _record, **_kwargs: False  # type: ignore[method-assign]
             records = [PaperRecord(doi="10.1111/dmcn.70356", title="")]
             results = [
                 DownloadResult(
@@ -4684,7 +4703,7 @@ class ACSBatchTests(unittest.TestCase):
                 pdf_dir = run_dir / "pdfs"
                 pdf_dir.mkdir(parents=True, exist_ok=True)
                 pdf_path = pdf_dir / f"{safe_name(record.doi)}.pdf"
-                pdf_path.write_bytes(b"%PDF- fake enough for manifest copy")
+                pdf_path.write_bytes(article_bytes(record.doi))
                 return DownloadResult(
                     doi=record.doi,
                     status="success",
@@ -4704,7 +4723,6 @@ class ACSBatchTests(unittest.TestCase):
                 carsi_cookie_dir=str(base / "carsi"),
             )
             downloader = FakeDownloader(cfg)
-            downloader._text_matches_record = lambda _text, _record, **_kwargs: True  # type: ignore[method-assign]
             records = [
                 PaperRecord(doi="10.1002/one"),
                 PaperRecord(doi="10.1002/two"),
@@ -4765,6 +4783,7 @@ class ACSBatchTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             base = Path(tmp)
             cfg = Config(
+                browser_backend="chrome",
                 output_dir=str(base / "out"),
                 cache_dir=str(base / "cache"),
                 cookie_path=str(base / "cookies.json"),

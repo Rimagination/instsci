@@ -39,6 +39,7 @@ uv tool install git+https://github.com/Rimagination/instsci.git
 git clone https://github.com/Rimagination/instsci.git
 cd instsci
 pip install -e .
+instsci setup
 ```
 
 当前命令和包名都是 `instsci`。
@@ -53,13 +54,14 @@ pip install -e .
 
 ### 浏览器后端
 
-默认使用开源 `patchright`（本地 Chrome 或自带 Chromium）。`cloakbrowser`、`camoufox` 是可选后端；`ego-lite` 通过 CDP 连接你已运行的 [ego lite](https://github.com/citrolabs/ego-lite) 桌面浏览器（macOS/Windows）。
+Windows 和 macOS 默认优先使用 [EGO Lite](https://lite.ego.app/)。安装后运行 `instsci setup`，缺少 EGO Lite 时会提示官网下载地址。也可以运行 `instsci setup --open-ego-download` 打开下载页。没有安装或启动失败时，自动模式会改用 Chrome（Patchright）。Linux 默认使用 Chrome。
+
+用 `--browser-backend chrome` 临时指定浏览器，用 `instsci setup --browser-backend chrome` 保存偏好，用 `instsci setup --browser-backend auto` 恢复默认。已保存的选择仍然有效。登录和验证期间不会自动换浏览器。
 
 ```bash
 instsci browser-doctor
-instsci fetch 10.1038/s41586-020-2649-2 --browser-backend patchright
-instsci fetch 10.1038/s41586-020-2649-2 --browser-backend ego-lite --ego-lite-cdp-url http://127.0.0.1:9351
-instsci papers dois.txt --publisher auto --browser-backend ego-lite --browser-headless false
+instsci papers dois.txt --publisher auto
+instsci papers dois.txt --publisher auto --browser-backend chrome
 ```
 
 安装可选后端：
@@ -69,7 +71,7 @@ pipx inject instsci cloakbrowser   # or: pip install -e ".[cloakbrowser]"
 pipx inject instsci camoufox       # or: pip install -e ".[camoufox]"
 ```
 
-ego-lite 需要先在它的设置或启动参数里打开 remote debugging port，例如 `ego-browser --remote-debugging-port=9351`；InstSci 不会杀进程或关闭你已有的 ego lite 窗口。完整说明见 [浏览器后端](docs/browser-backends.md)。
+InstSci 会复用专用浏览器目录和兼容的在线会话。默认无需手动开调试端口。仅在需要连接已有窗口时指定 `--ego-lite-cdp-url`。详见[浏览器后端](docs/browser-backends.md)。
 
 > InstSci 只走开放获取、出版商 API 和你本人的机构订阅渠道，不包含任何灰色源。
 
@@ -82,7 +84,6 @@ instsci setup --school "你的学校或机构"
 instsci elsevier-setup --api-key YOUR_ELSEVIER_KEY --validate
 instsci search "perovskite solar cells" --limit 10
 instsci fetch "10.1038/s41586-020-2649-2"
-instsci papers dois.txt --publisher auto --output ./runs/papers
 instsci papers dois.txt --publisher auto --output ./runs/papers --detach
 instsci jobs status
 instsci jobs tail <job-id>
@@ -95,32 +96,40 @@ MCP：
 instsci-mcp
 ```
 
-### 文献清单与离线队列
+### 一份清单，多家出版社
 
-`batch`、`papers` 和 `publisher-batch` 共用 TXT/CSV/TSV 输入解析：支持 DOI、doi.org 链接和含一个 DOI 的引文行，按 DOI 去重。CSV/TSV 可用 `doi,title,published,url` 表头；`identifier`、`year`、`标题`、`题名`、`年份` 也可识别。表格中的标题会传递给浏览器下载流程。
-
-混合出版社清单可先离线拆分，全程无需登录或发起下载：
+用 `papers` 一次提交混合清单。InstSci 按 DOI 去重，在同一个可见浏览器会话里依次处理各家出版社，再按输入顺序汇总。用 `dashboard` 查看进度，定位等待登录或验证的标签页，暂停或继续任务。
 
 ```bash
-instsci queue references.csv --output ./runs/reading-queue
-instsci papers ./runs/reading-queue/acs.csv --publisher acs --institution "你的学校或机构"
+instsci doctor
+instsci papers references.csv --publisher auto --output ./runs/reading --detach
+instsci dashboard
 ```
 
-输出目录须为新目录。`queue.json` 记录输入数、重复数、未识别行及各组命令参数 `argv`，每组 CSV 可直接交给 `papers`。未识别行保留原字段和行号；未知出版社 DOI 存入 `unknown.csv`，需补充选择出版社。直接下载遇到未识别行会先停止，便于纠正输入。
+- 支持 TXT、CSV、TSV、RIS、JSON、ScanSci `.queue` 和 EasyZot 题录。XLSX 和 BibTeX 需要可选依赖，源码安装用 `pip install -e ".[lists]"`。
+- CSV 或 TSV 可用 `doi,title,published,authors,journal,source_id`。同一个 DOI 对应多个来源条目时只下载一次，逐条回执保存在 `complete/handoff.tsv`。
+- 只做离线整理时，用 `instsci queue references.csv -o ./runs/reading-queue`。输出到新目录，`queue.json` 记录重复数和未解析行。未知出版社保留在 `unknown.csv`。`papers --no-resolve` 可关闭 DOI 跳转预查。
+- `complete/pdfs/` 保存核验通过的正文，`complete/review/` 保留待复核文件。`complete/missing.queue` 可以交回 ScanSci PDF。`instsci export-easyzot ./runs/reading` 为带有 EasyZot 条目键的结果生成离线预览输入。选条目、查缺件、授权和入库均由 EasyZot 负责。
 
-出版社分组来自 DOI 前缀预测，权限与 PDF 获取结果仍由浏览器流程确认。当前支持 UTF-8 TXT/CSV/TSV；XLSX、BibTeX、RIS 请先导出 DOI 表格。ScanSci 队列中的 `channel`、`oa_url` 列不会改变 InstSci 的访问路线。
+详见[批量下载、人工接手和工具衔接](docs/reading-lists.md)与[ScanSci PDF 借鉴记录](docs/scansci-adoption.md)。
 
-与 ScanSci PDF 的对照及后续优先级见 [借鉴报告](docs/scansci-adoption.md)。
+### 校园网和单位内网
+
+`instsci papers dois.txt --publisher auto` 可先不填学校。程序优先复用兼容的授权会话，新启动的专用 Chrome 和 EGO Lite 默认直连，先打开论文页检查全文权限。只有需要机构登录时才用 `--institution` 指定学校或单位。真人验证和机构登录是两个独立步骤。
+
+`--network direct` 明确要求专用浏览器直连，`--network system` 沿用系统网络。已打开的 EGO Lite 保持原有网络设置。直连不改变系统代理，也无法移除系统 VPN、TUN 或网关转发。详见[浏览器网络设置](docs/browser-backends.md#publisher-network)。
 
 ### 失败恢复与 OA 回退
 
-已知临时失败会等待 30 秒后以单线程重试一轮，重试条目之间间隔 5 秒；`--no-retry` 可关闭。登录、验证码、权限和未知失败需按报告处理。broker 重试复用同一个可见浏览器上下文。
+常见临时故障等待 30 秒后单线程重试一次，两篇之间间隔 5 秒。`--no-retry` 可关闭自动重试。遇到限流会单独记录该出版社的冷却时间。登录、验证码和权限问题需要人工处理。
 
 ```bash
+instsci jobs resume JOB_ID
 instsci jobs resume JOB_ID --transient-only
+instsci jobs resume JOB_ID --institution "你的学校或机构"
 ```
 
-普通 `jobs resume` 保留所有未完成记录；`--transient-only` 只选择已识别的临时失败。HTTP 元数据请求会遵守 `Retry-After`；等待超出上限时返回错误供上层处理。
+续跑会核对检查点和文件内容，复用完整且身份匹配的论文。`--transient-only` 只重试临时故障。新任务保留原清单和复用文件，旧目录由用户保留。
 
 `fetch`、`batch` 和 MCP `fetch_paper` 在 Unpaywall 未取得足够正文后查询 OpenAIRE Graph API v3。候选必须匹配目标 DOI，并在实例级别标注开放访问；最多尝试 5 个，复用 OA 下载和字节验证，检查新增候选的 DOI/标题匹配。无需新增 key 或依赖。出版社专用 `papers` 命令继续走现有浏览器流程。
 
@@ -162,6 +171,7 @@ Development install:
 git clone https://github.com/Rimagination/instsci.git
 cd instsci
 pip install -e .
+instsci setup
 ```
 
 The command and package name are both `instsci`.
@@ -176,13 +186,14 @@ InstSci caches the optional CloakBrowser binary inside `instsci/_browsers/cloakb
 
 ### Browser Backends
 
-The default backend is open-source `patchright` (local Chrome or its bundled Chromium). `cloakbrowser` and `camoufox` are optional extras. `ego-lite` attaches over CDP to a running [ego lite](https://github.com/citrolabs/ego-lite) desktop browser (macOS/Windows).
+InstSci defaults to [EGO Lite](https://lite.ego.app/) on Windows and macOS. Run `instsci setup` after installation for download guidance or `instsci setup --open-ego-download` to open the official site. Auto mode uses Chrome through Patchright on Linux or when EGO Lite is missing or cannot start.
+
+Use `--browser-backend chrome` for one command, `instsci setup --browser-backend chrome` to save a preference, or `instsci setup --browser-backend auto` to restore the default. Existing preferences are respected. InstSci keeps the same browser during sign-in and verification.
 
 ```bash
 instsci browser-doctor
-instsci fetch 10.1038/s41586-020-2649-2 --browser-backend patchright
-instsci fetch 10.1038/s41586-020-2649-2 --browser-backend ego-lite --ego-lite-cdp-url http://127.0.0.1:9351
-instsci papers dois.txt --publisher auto --browser-backend ego-lite --browser-headless false
+instsci papers dois.txt --publisher auto
+instsci papers dois.txt --publisher auto --browser-backend chrome
 ```
 
 Install optional backends:
@@ -192,7 +203,7 @@ pipx inject instsci cloakbrowser   # or: pip install -e ".[cloakbrowser]"
 pipx inject instsci camoufox       # or: pip install -e ".[camoufox]"
 ```
 
-ego lite must expose its remote debugging port first, for example `ego-browser --remote-debugging-port=9351`. InstSci never kills ego lite or closes your existing windows. See [Browser backends](docs/browser-backends.md) for details.
+InstSci reuses a dedicated profile and compatible live sessions. Only supply `--ego-lite-cdp-url` to attach to an existing window. See [Browser backends](docs/browser-backends.md).
 
 > InstSci only uses Open Access, publisher APIs, and your own institutional entitlement. It contains no grey sources.
 
@@ -205,7 +216,6 @@ instsci setup --school "Your Institution"
 instsci elsevier-setup --api-key YOUR_ELSEVIER_KEY --validate
 instsci search "perovskite solar cells" --limit 10
 instsci fetch "10.1038/s41586-020-2649-2"
-instsci papers dois.txt --publisher auto --output ./runs/papers
 instsci papers dois.txt --publisher auto --output ./runs/papers --detach
 instsci jobs status
 instsci jobs tail <job-id>
@@ -218,18 +228,23 @@ MCP:
 instsci-mcp
 ```
 
-### Lists And Offline Queues
-
-`batch`, `papers`, and `publisher-batch` accept UTF-8 TXT/CSV/TSV inputs, normalize DOI links, and deduplicate DOIs. Tables support `doi,title,published,url` columns, with `identifier` and `year` aliases. Titles are passed to the browser workflow.
+### Mixed reading lists and handoff
 
 ```bash
-instsci queue references.csv --output ./runs/reading-queue
-instsci papers ./runs/reading-queue/acs.csv --publisher acs --institution "Your Institution"
+instsci doctor
+instsci papers references.csv --publisher auto --output ./runs/reading --detach
+instsci dashboard
 ```
 
-Use a new output directory. The offline planner writes publisher CSVs and `queue.json` with counts, unresolved rows, and command argument arrays. Unknown publisher DOIs go to `unknown.csv` for explicit publisher selection. Prefix predictions are routing hints; access evidence comes from the visible browser workflow. Export XLSX/BibTeX/RIS to a DOI table first. ScanSci `channel` and `oa_url` columns do not change InstSci access routes. Download commands stop on unresolved rows so they can be corrected before a run.
+A single visible session handles multiple publishers. Follow manual steps in the original browser tab. Use `instsci jobs resume JOB_ID` to recheck saved PDFs before retrying unfinished records. The new output keeps the original order and includes previously verified files.
+
+Use TXT, CSV, TSV, RIS, JSON, a ScanSci `.queue` or an EasyZot item list. Install `pip install -e ".[lists]"` for XLSX and BibTeX. Use `instsci queue references.csv -o ./runs/reading-queue` for an offline plan. The plan preserves unresolved rows in `queue.json`. With `papers`, use `--no-resolve` to disable redirect checks for conflicting or unknown publishers.
+
+Find verified articles in `complete/pdfs/`, uncertain files in `complete/review/`, per-source receipts in `complete/handoff.tsv` and a ScanSci retry list in `complete/missing.queue`. For EasyZot items, `instsci export-easyzot ./runs/reading` prepares local attachment inputs. EasyZot handles library selection, attachment checks, authorization and any library changes.
 
 ### Access And Compliance
+
+On a campus or institutional network, try `instsci papers dois.txt --publisher auto` first. A new managed Chromium browser uses a direct connection. Add `--institution` if the publisher requires sign-in. Use `--network system` for a required system proxy. See [publisher networking](docs/browser-backends.md#publisher-network).
 
 Known transient publisher failures receive one sequential retry pass after a 30-second cooldown, with 5 seconds between records. `--no-retry` disables it. Broker retries retain the same visible browser context. Use `instsci jobs resume JOB_ID --transient-only` to select temporary failures; ordinary resume keeps all unfinished records. Login, CAPTCHA, entitlement and unknown failures require attention.
 

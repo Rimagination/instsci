@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="instsci" content="__LOCAL_TOKEN__">
+<title>InstSci 下载任务</title>
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <img class="brand" src="/instsci.png" alt="InstSci" width="116" height="32">
+  <button id="sidebar" class="tc-icon-btn" aria-label="收起任务栏" title="收起任务栏" aria-expanded="true" aria-controls="recent" data-icon="PanelLeft"></button>
+  <div id="connection"><span class="dot"></span><span id="sync">正在连接本机</span></div>
+  <button id="theme" class="tc-icon-btn" aria-label="切换外观" title="切换外观" data-icon="Monitor"></button>
+  <button id="reload" class="tc-icon-btn" aria-label="刷新任务" title="刷新任务" data-icon="RefreshCw"></button>
+</header>
+<div class="layout">
+  <aside id="recent">
+    <h2>近期任务 <span id="job-count"></span></h2>
+    <nav id="jobs" class="tc-scroll-fade" aria-label="切换下载任务"></nav>
+    <select id="pick" aria-label="切换下载任务"></select>
+    <details id="environment" open>
+      <summary data-icon="Laptop">本机环境<span data-icon="ChevronDown"></span></summary>
+      <dl id="environment-list"></dl>
+      <p id="route-note"></p>
+    </details>
+  </aside>
+  <main id="content" class="tc-scroll-fade">
+    <div class="inner">
+      <div id="initial">正在读取本机任务…</div>
+      <div id="empty" hidden>
+        <div class="emblem" data-icon="Inbox"></div>
+        <h1>从一份论文清单开始</h1>
+        <p>每行写一个 DOI，或准备一份含 DOI 列的表格。在终端运行下面的命令，任务进度就会出现在这里。</p>
+        <div class="command"><code>instsci papers dois.txt --detach</code><button id="copy-example" class="tc-btn-brand" data-icon="Copy">复制命令</button></div>
+        <p>需要登录或真人验证时，请在原浏览器里完成。</p>
+      </div>
+      <section id="task" hidden aria-labelledby="name">
+        <div class="task-heading">
+          <div><h1 id="name"></h1><div id="task-date" class="eyebrow"></div></div>
+          <div id="controls" class="actions"></div>
+        </div>
+        <section class="overview" aria-label="任务进度">
+          <div id="progress" class="ring" role="progressbar" aria-label="已核验正文占比">
+            <div class="ring-value" aria-hidden="true"><span id="percent"></span><span>%</span></div>
+          </div>
+          <div class="metrics"><div id="total"></div><div id="stats"></div></div>
+          <div id="attention" role="status" hidden></div>
+        </section>
+        <div class="paper-tools">
+          <div id="filters" role="group" aria-label="按状态筛选"><span id="indicator" aria-hidden="true"></span></div>
+          <label class="search" data-icon="Search">
+            <input type="search" id="keyword" placeholder="搜索题名、DOI 或出版社" aria-label="搜索论文">
+          </label>
+        </div>
+        <div id="headings" class="columns"><span>论文</span><span>出版社</span><span>进度</span><span></span></div>
+        <div id="papers"></div>
+        <button id="more" class="tc-btn-secondary" hidden>显示更多</button>
+        <footer><span id="job-id"></span><span>仅本机可访问</span></footer>
+      </section>
+    </div>
+  </main>
+</div>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

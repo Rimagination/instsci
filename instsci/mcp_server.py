@@ -276,20 +276,20 @@ async def plan_publisher_pdf_workflow(
     client should use to start InstSci's visible browser-backed workflow.
 
     Args:
-        doi_file: Path to a DOI text file, one DOI per line.
+        doi_file: Path to a DOI list, table, bibliography, ScanSci queue or EasyZot JSON selection.
         publisher: "auto" for instsci papers, or a publisher profile key/alias.
         institution: Subscription institution search text. If empty, config is checked.
         output: Run output directory.
         format: Output format - "json" (default) or "markdown".
-        browser_backend: Optional backend override (patchright, cloakbrowser,
-            camoufox, ego-lite). Empty uses the configured default.
+        browser_backend: Optional override (auto, ego-lite, chrome, patchright,
+            cloakbrowser, camoufox). Auto prefers EGO Lite, then Chrome.
     """
     from . import browser_backend as backend_module
 
     if not doi_file.strip():
         payload = {
             "status": "doi_file_required",
-            "next_action": "Provide a DOI text file path, one DOI per line.",
+            "next_action": "Provide a local reading list path, such as dois.txt or references.csv.",
             "known_publishers": list_publisher_profiles(),
         }
         return _format_plan_markdown(payload) if format.lower() == "markdown" else _json_response(payload)
@@ -351,11 +351,11 @@ async def plan_publisher_pdf_workflow(
             argv += ["--browser-backend", browser_backend.strip()]
 
     command = _command_from_argv(argv)
-    status = "ready" if resolved_institution else "institution_required"
+    status = "ready"
     next_action = (
         "Run the command in a visible desktop session and keep the browser open for SSO, 2FA, CAPTCHA, and PDF verification."
         if resolved_institution
-        else "Ask the user for their own subscription institution, then rerun with --institution. Do not use a hard-coded default."
+        else "Try the article in the visible browser first. Ask for the institution only if the publisher requires SSO."
     )
     payload = {
         "status": status,
@@ -363,6 +363,7 @@ async def plan_publisher_pdf_workflow(
         "workflow_command": workflow_command,
         "requires_visible_browser": True,
         "browser_backend": backend_info,
+        "publisher_network": config.publisher_network,
         "evidence_standard": "browser verified",
         "http_preflight_scope": "MCP planning, DOI resolution, requests, curl, and publisher-doctor are HTTP preflight only.",
         "final_pdf_verdict_requires": policy.get("final_pdf_verdict_requires"),
@@ -390,9 +391,32 @@ async def plan_publisher_pdf_workflow(
     else:
         payload["argv_template"] = argv
         payload["command_template"] = command
+        campus_argv = list(argv)
+        index = campus_argv.index("--institution")
+        del campus_argv[index:index + 2]
+        payload["argv"] = campus_argv
+        payload["command"] = _command_from_argv(campus_argv)
     if format.lower() == "markdown":
         return _format_plan_markdown(payload)
     return _json_response(payload)
+
+
+@mcp.tool()
+async def get_download_progress(job_id: str = "", limit: int = 10) -> str:
+    """Read local browser job progress, access hints and manual steps. Never submit or log in.
+
+    Records marked verified are local file identity checks. A campus route or a
+    previous browser success is not proof of current publisher authorization.
+    """
+    from .progress import environment, snapshot
+
+    cfg = Config.load()
+    try:
+        report = snapshot(cfg, job_id, limit=min(50, max(1, limit)))
+    except FileNotFoundError:
+        return _json_response({"error": "job_not_found"})
+    report["environment"] = environment(cfg)
+    return _json_response(report)
 
 
 @mcp.tool()

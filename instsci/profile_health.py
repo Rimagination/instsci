@@ -42,7 +42,11 @@ def chrome_time_to_iso(value: int | None) -> str:
 
 def candidate_profile_dirs(config: Config, *, workspace: Path | None = None) -> list[Path]:
     """Return known local browser profile candidates in priority order."""
+    from .browser_backend import ego_profile
+
+    ego = ego_profile(config)
     candidates = [
+        ego if ego.is_dir() else None,
         Path(config.chrome_profile_dir) if config.chrome_profile_dir else None,
         DEFAULT_BASE_DIR / "chrome-profile",
     ]
