@@ -24,6 +24,7 @@ from rich.table import Table
 
 from .config import Config
 from .fetcher import PaperFetcher
+from .publisher_profiles import publisher_profile_key
 from .schools import get_school, list_schools, search_schools
 from .sources import semantic_scholar
 
@@ -196,9 +197,8 @@ def _resolve_papers_profile(records, publisher: str):
     from .publisher_profiles import get_publisher_profile, infer_publisher_profile, list_publisher_profiles
 
     if publisher.strip().lower() == "auto":
-        inferred = [infer_publisher_profile(record.doi) for record in records]
-        profiles = {profile for profile in inferred if profile is not None}
-        if len(profiles) != 1 or len(profiles) != len(set(inferred)):
+        profiles = {infer_publisher_profile(record.doi) for record in records}
+        if len(profiles) != 1 or None in profiles:
             console.print("[red]Could not infer one publisher for all DOIs.[/red]")
             console.print("Run instsci queue on this file to split it into publisher groups.")
             console.print(f"[yellow]Use --publisher with one of: {', '.join(list_publisher_profiles())}.[/yellow]")
@@ -210,13 +210,6 @@ def _resolve_papers_profile(records, publisher: str):
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
-
-
-def _broker_key_for_profile(profile, publisher: str) -> str:
-    profile_key_arg = publisher.strip().lower().replace(" ", "-")
-    if profile_key_arg and profile_key_arg != "auto":
-        return profile_key_arg
-    return profile.name.lower().replace(" ", "-")
 
 
 def _normalize_carsi_portal_preauth(
@@ -784,7 +777,7 @@ def publisher_batch(
     else:
         institution = _resolve_subscription_institution(cfg, institution)
     institution_aliases = _configured_institution_aliases(cfg, institution)
-    profile_key = publisher.strip().lower().replace(" ", "-")
+    profile_key = publisher_profile_key(profile.name)
     run_dir = Path(output) if output else Path("downloads") / f"{profile_key}_{len(records)}" / f"cloak_{datetime.now():%Y%m%d_%H%M%S}"
     console.print(f"[bold]Publisher profile:[/bold] {profile.name}")
     console.print(f"[bold]Found {len(records)} DOI records.[/bold]")
@@ -794,7 +787,7 @@ def publisher_batch(
         console.print("[bold]Supplementary mode:[/bold] attachments only; primary PDF capture is skipped.")
     console.print("[dim]If a CloakBrowser window stops on SSO or 2FA, complete it there and leave the window open.[/dim]")
 
-    broker_publisher = _broker_key_for_profile(profile, publisher)
+    broker_publisher = profile_key
     if detach and not broker:
         console.print("[red]--detach requires the long-lived session broker. Remove --no-broker.[/red]")
         raise typer.Exit(1)
@@ -945,7 +938,7 @@ def papers(
     else:
         institution = _resolve_subscription_institution(cfg, institution)
     institution_aliases = _configured_institution_aliases(cfg, institution)
-    profile_key = profile.name.lower().replace(" ", "-")
+    profile_key = publisher_profile_key(profile.name)
     run_dir = Path(output) if output else Path("downloads") / f"papers_{profile_key}_{len(records)}" / f"browser_{datetime.now():%Y%m%d_%H%M%S}"
 
     console.print(f"[bold]Recommended route:[/bold] browser-based publisher workflow ({profile.name})")
@@ -956,7 +949,7 @@ def papers(
     if supplementary_only:
         console.print("[bold]Supplementary mode:[/bold] attachments only; primary PDF capture is skipped.")
 
-    broker_publisher = _broker_key_for_profile(profile, publisher)
+    broker_publisher = profile_key
     if detach and not broker:
         console.print("[red]--detach requires the long-lived session broker. Remove --no-broker.[/red]")
         raise typer.Exit(1)
@@ -1155,6 +1148,11 @@ def jobs_resume(
     if not broker_publisher:
         console.print("[red]Job is missing broker publisher metadata.[/red]")
         raise typer.Exit(1)
+    try:
+        broker_publisher = publisher_profile_key(broker_publisher)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
 
     cfg = Config.load()
     browser_profile = str(job.get("browser_profile") or "")

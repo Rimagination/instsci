@@ -135,6 +135,26 @@ class PaperInputTests(unittest.TestCase):
             write_publisher_queue(parsed, self.root)
         self.assertEqual(sentinel.read_text(), "keep me")
 
+    def test_emerald_and_tandf_queue_and_cli_use_the_same_broker_keys(self):
+        source = self.source("https://doi.org/10.1108/BPMJ-04-2024-0286\n10.1080/2159676X.2019.1628806\n")
+        manifest = write_publisher_queue(read_paper_input(source), self.root / "queue")
+        self.assertEqual(manifest["counts"]["unknown_publisher"], 0)
+        self.assertEqual([g["publisher"] for g in manifest["groups"]], ["emerald", "tandfonline"])
+        config = Config(carsi_idp_name="Example University")
+        summary = {"success": 1, "missing": 0, "unverified": 0, "verified_match": 1,
+                   "pdf_dir": "pdfs", "manifest": "manifest.csv"}
+        for group, alias in zip(manifest["groups"], ("Emerald Insight", "Taylor & Francis")):
+            for command, arg in (("papers", "auto"), ("publisher-batch", alias)):
+                with self.subTest(alias=alias, command=command), \
+                     patch("instsci.cli.Config.load", return_value=config), \
+                     patch("instsci.cli._ensure_session_broker", return_value=True) as ensure, \
+                     patch("instsci.session_broker.submit_broker_job", return_value=summary) as submit:
+                    result = CliRunner().invoke(app, [command, group["input_file"], "-p", arg])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual(ensure.call_args.kwargs["broker_publisher"], group["publisher"])
+                    self.assertEqual(submit.call_args.kwargs["publisher"], group["publisher"])
+                    self.assertFalse(submit.call_args.kwargs["include_supplementary"])
+
     def test_queue_is_offline_and_needs_no_institution(self):
         source = self.source("10.1021/a\nnot resolved\n")
         with patch("instsci.cli.Config.load", side_effect=AssertionError("must stay offline")), \

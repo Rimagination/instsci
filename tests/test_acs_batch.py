@@ -233,6 +233,14 @@ class ACSBatchTests(unittest.TestCase):
         self.assertEqual(get_publisher_profile("science").name, "Science")
         self.assertIn("acs", list_publisher_profiles())
 
+    def test_emerald_article_markers_only_match_publisher_paths(self):
+        profile = get_publisher_profile("emerald")
+        downloader = PublisherBatchDownloader(Config(), profile=profile)
+        article = "https://www.emerald.com/bpmj/article/31/6/2094/1249294/title"
+        self.assertTrue(downloader._is_success_article_url(article))
+        self.assertFalse(downloader._is_success_article_url("https://example.org/article/123"))
+        self.assertFalse(downloader._is_success_article_url(f"https://www.emerald.com/signin?next={article}"))
+
     def test_profile_registry_infers_common_doi_prefixes(self):
         self.assertIs(infer_publisher_profile("10.1021/acs.est.6c00693"), ACS_PROFILE)
         self.assertIs(infer_publisher_profile("10.1002/example"), WILEY_PROFILE)

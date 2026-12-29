@@ -48,6 +48,10 @@ class PublisherProfile:
     institution_input_selectors: tuple[str, ...] = field(default_factory=tuple)
     institution_result_selectors: tuple[str, ...] = field(default_factory=tuple)
 
+    def matches_host(self, hostname: str) -> bool:
+        host = hostname.lower().rstrip(".")
+        return any(host == domain or host.endswith(f".{domain}") for domain in self.base_domains)
+
     def article_url(self, doi: str) -> str:
         if self.name.lower() == "aps":
             return _aps_article_url(doi) or self.article_url_template.format(doi=doi)
@@ -763,6 +767,47 @@ SCIENCE_PROFILE = PublisherProfile(
     supplementary_url_markers=("supplementary", "supplement", "suppl_file"),
 )
 
+EMERALD_PROFILE = PublisherProfile(
+    name="Emerald",
+    article_url_template="https://doi.org/{doi}",
+    # Silverchair uses journal and asset IDs that cannot be inferred from the DOI.
+    pdf_url_templates=(),
+    success_url_markers=("/article/", "/insight/content/doi/"),
+    auth_url_markers=("login.openathens.net", "/signin", "/login", "/shibboleth/"),
+    auth_title_markers=("OpenAthens", "Institutional Login", "Sign In"),
+    sso_text_markers=(
+        "sign in via your institution", "sign in through your institution",
+        "access through your institution", "institutional login", "openathens",
+    ),
+    aliases=("emerald insight", "emerald-insight", "emeraldinsight", "emerald publishing"),
+    doi_prefixes=("10.1108",),
+    sample_dois=("10.1108/BPMJ-04-2024-0286",),
+    base_domains=("emerald.com", "emeraldinsight.com"),
+    pdf_url_markers=("/article-pdf/", "/full/pdf", ".pdf"),
+    supplementary_url_markers=("/supplementary-material/", "supplementary", "suppl_file"),
+)
+
+TANDFONLINE_PROFILE = PublisherProfile(
+    name="Taylor & Francis",
+    article_url_template="https://www.tandfonline.com/doi/full/{doi}",
+    pdf_url_templates=("https://www.tandfonline.com/doi/pdf/{doi}",),
+    success_url_markers=("tandfonline.com/doi/",),
+    auth_url_markers=("login.openathens.net", "/action/ssostart", "/action/showlogin", "/login"),
+    auth_title_markers=("OpenAthens", "Institutional Login", "Log in to Taylor & Francis"),
+    sso_text_markers=(
+        "log in via your institution", "log in through your institution",
+        "access through your institution", "institutional access", "openathens",
+    ),
+    aliases=("tandf", "t&f", "taylorandfrancis", "taylor-francis", "taylor and francis",
+             "taylor-and-francis", "taylor & francis online"),
+    doi_prefixes=("10.1080",),
+    sample_dois=("10.1080/2159676X.2019.1628806",),
+    base_domains=("tandfonline.com",),
+    pdf_url_markers=("/doi/pdf/", "/doi/epdf/"),
+    supplementary_url_markers=("/doi/suppl/", "/doi/suppl_file/", "/doi/supplfiles/", "supplementary"),
+)
+
+
 PUBLISHER_PROFILES = {
     "acs": ACS_PROFILE,
     "aip": AIP_PROFILE,
@@ -773,6 +818,7 @@ PUBLISHER_PROFILES = {
     "copernicus": COPERNICUS_PROFILE,
     "wiley": WILEY_PROFILE,
     "elsevier": ELSEVIER_PROFILE,
+    "emerald": EMERALD_PROFILE,
     "frontiers": FRONTIERS_PROFILE,
     "ieee": IEEE_PROFILE,
     "iop": IOP_PROFILE,
@@ -784,13 +830,14 @@ PUBLISHER_PROFILES = {
     "rsc": RSC_PROFILE,
     "science": SCIENCE_PROFILE,
     "springer": SPRINGER_PROFILE,
+    "tandfonline": TANDFONLINE_PROFILE,
     "world-scientific": WORLD_SCIENTIFIC_PROFILE,
 }
 
-_PROFILE_ALIASES = {
-    alias.lower(): profile
-    for profile in PUBLISHER_PROFILES.values()
-    for alias in (profile.name, *profile.aliases)
+_PROFILE_KEYS = {
+    alias.lower(): key
+    for key, profile in PUBLISHER_PROFILES.items()
+    for alias in (key, profile.name, *profile.aliases)
 }
 
 
@@ -799,14 +846,18 @@ def list_publisher_profiles() -> list[str]:
     return sorted(PUBLISHER_PROFILES)
 
 
-def get_publisher_profile(name: str) -> PublisherProfile:
-    """Resolve a publisher profile by key, display name, or alias."""
-    key = name.strip().lower()
-    profile = PUBLISHER_PROFILES.get(key) or _PROFILE_ALIASES.get(key)
-    if profile is None:
+def publisher_profile_key(name: str) -> str:
+    """Resolve CLI, broker, queue and catalog names to the same registry key."""
+    key = _PROFILE_KEYS.get(name.strip().lower())
+    if key is None:
         available = ", ".join(list_publisher_profiles())
         raise ValueError(f"Unknown publisher profile '{name}'. Available: {available}")
-    return profile
+    return key
+
+
+def get_publisher_profile(name: str) -> PublisherProfile:
+    """Resolve a publisher profile by key, display name, or alias."""
+    return PUBLISHER_PROFILES[publisher_profile_key(name)]
 
 
 def infer_publisher_profile(doi: str) -> PublisherProfile | None:
@@ -820,13 +871,8 @@ def infer_publisher_profile(doi: str) -> PublisherProfile | None:
 
 def infer_publisher_profile_from_url(url: str) -> PublisherProfile | None:
     """Infer a publisher profile from a resolved landing or publisher URL."""
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    lower_url = url.lower()
+    host = urlparse(url).hostname or ""
     for profile in PUBLISHER_PROFILES.values():
-        domains = profile.base_domains or ()
-        if any(host == domain or host.endswith(f".{domain}") for domain in domains):
-            return profile
-        if any(marker.lower() in lower_url for marker in profile.success_url_markers):
+        if profile.matches_host(host):
             return profile
     return None

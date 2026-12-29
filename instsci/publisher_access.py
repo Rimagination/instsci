@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
 from .publisher_pdf_router import build_pdf_candidates, discover_pdf_candidates_from_html
-from .publisher_profiles import get_publisher_profile, list_publisher_profiles
+from .publisher_profiles import get_publisher_profile, list_publisher_profiles, publisher_profile_key
 
 CATALOG_PATH = Path(__file__).parent / "data" / "publisher_access_catalog.json"
 BROWSER_VERIFICATION_MATRIX_PATH = Path(__file__).parent / "data" / "publisher_browser_verification_matrix.json"
@@ -58,7 +59,7 @@ def verify_publisher_access(
     """
     catalog = load_publisher_access_catalog()
     profile = get_publisher_profile(publisher)
-    key = _profile_key(publisher)
+    key = publisher_profile_key(publisher)
     entry = catalog["publishers"][key]
     doi = entry["verification"]["sample_doi"]
     http = session or requests.Session()
@@ -90,8 +91,10 @@ def verify_publisher_access(
             candidate_probes.append(_probe_candidate(http, url, timeout=timeout))
 
     expected_domains = [domain.lower() for domain in entry["verification"].get("expected_domains", [])]
-    chain_haystack = " ".join(chain).lower()
-    resolved_to_expected_domain = any(domain in chain_haystack for domain in expected_domains)
+    hosts = [(urlparse(url).hostname or "").rstrip(".") for url in chain]
+    resolved_to_expected_domain = any(
+        host == domain or host.endswith(f".{domain}") for host in hosts for domain in expected_domains
+    )
     observed_access = _observed_access(landing, candidate_probes)
     return {
         "profile_key": key,
@@ -129,14 +132,6 @@ def verify_publishers(
         )
         for key in keys
     ]
-
-
-def _profile_key(publisher: str) -> str:
-    profile = get_publisher_profile(publisher)
-    for key in list_publisher_profiles():
-        if get_publisher_profile(key) is profile:
-            return key
-    raise ValueError(f"Unknown publisher profile: {publisher}")
 
 
 def _get(session: requests.Session, url: str, **kwargs):

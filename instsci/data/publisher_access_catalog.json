@@ -964,6 +964,97 @@
           "/doi/pdf/"
         ]
       }
+    },
+    "emerald": {
+      "profile_key": "emerald",
+      "display_name": "Emerald",
+      "pdf_route_strategy": [
+        "page_discovered_pdf_links"
+      ],
+      "identity": {
+        "anonymous_access": "open_access_articles_only",
+        "closed_access_requires": [
+          "institutional_ip_or_proxy",
+          "federated_sso_or_openathens",
+          "personal_or_library_subscription"
+        ],
+        "login_entry_hints": [
+          "Sign in via your institution",
+          "OpenAthens"
+        ],
+        "challenge_risk": "unknown"
+      },
+      "persistence": {
+        "stores": [
+          "browser_profile_dir",
+          "carsi_cookie_dir/emerald.json",
+          "attempt_cache"
+        ],
+        "preferred": "persistent_browser_profile",
+        "notes": "Follow the DOI to the journal article. Read citation_pdf_url or the article PDF link for its asset ID."
+      },
+      "link_characteristics": [
+        "citation_pdf_url",
+        "/article-pdf/",
+        "/full/pdf"
+      ],
+      "verification": {
+        "sample_doi": "10.1108/BPMJ-04-2024-0286",
+        "expected_domains": [
+          "emerald.com",
+          "emeraldinsight.com"
+        ],
+        "expected_pdf_markers": [
+          "/article-pdf/",
+          "/full/pdf"
+        ]
+      }
+    },
+    "tandfonline": {
+      "profile_key": "tandfonline",
+      "display_name": "Taylor & Francis",
+      "pdf_route_strategy": [
+        "doi_pdf_template",
+        "page_discovered_pdf_links"
+      ],
+      "identity": {
+        "anonymous_access": "open_access_articles_only",
+        "closed_access_requires": [
+          "institutional_ip_or_proxy",
+          "federated_sso_or_openathens",
+          "personal_or_library_subscription"
+        ],
+        "login_entry_hints": [
+          "Log in via your institution",
+          "Institutional Access",
+          "OpenAthens"
+        ],
+        "challenge_risk": "unknown"
+      },
+      "persistence": {
+        "stores": [
+          "browser_profile_dir",
+          "carsi_cookie_dir/tandfonline.json",
+          "attempt_cache"
+        ],
+        "preferred": "persistent_browser_profile",
+        "notes": "Keep the article and PDF in the same visible publisher session."
+      },
+      "link_characteristics": [
+        "citation_pdf_url",
+        "/doi/pdf/",
+        "/doi/epdf/"
+      ],
+      "verification": {
+        "sample_doi": "10.1080/2159676X.2019.1628806",
+        "expected_domains": [
+          "tandfonline.com"
+        ],
+        "expected_pdf_markers": [
+          "/doi/pdf/",
+          "/doi/epdf/"
+        ]
+      }
     }
   }
 }

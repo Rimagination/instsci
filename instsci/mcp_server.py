@@ -16,7 +16,7 @@ from .publisher_access import (
     load_publisher_access_catalog,
     load_publisher_browser_verification_matrix,
 )
-from .publisher_profiles import get_publisher_profile, list_publisher_profiles
+from .publisher_profiles import list_publisher_profiles, publisher_profile_key
 from .sources import semantic_scholar
 
 # Logging must go to stderr (stdout is used by MCP stdio transport)
@@ -53,14 +53,6 @@ def _reset_fetcher():
 
 def _json_response(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-def _publisher_key(publisher: str) -> str:
-    profile = get_publisher_profile(publisher)
-    for key in list_publisher_profiles():
-        if get_publisher_profile(key) is profile:
-            return key
-    raise ValueError(f"Unknown publisher profile: {publisher}")
 
 
 def _unknown_publisher_payload(publisher: str) -> dict[str, Any]:
@@ -210,7 +202,7 @@ async def get_publisher_access_catalog(publisher: str = "", format: str = "json"
     catalog = load_publisher_access_catalog()
     if publisher.strip():
         try:
-            key = _publisher_key(publisher)
+            key = publisher_profile_key(publisher)
         except ValueError:
             payload = _unknown_publisher_payload(publisher)
         else:
@@ -243,7 +235,7 @@ async def get_publisher_browser_verification_matrix(
     matrix = load_publisher_browser_verification_matrix()
     if publisher.strip():
         try:
-            key = _publisher_key(publisher)
+            key = publisher_profile_key(publisher)
         except ValueError:
             payload = _unknown_publisher_payload(publisher)
         else:
@@ -314,7 +306,7 @@ async def plan_publisher_pdf_workflow(
         ]
     else:
         try:
-            publisher_arg = _publisher_key(publisher_value)
+            publisher_arg = publisher_profile_key(publisher_value)
         except ValueError:
             payload = _unknown_publisher_payload(publisher_value)
             payload.update(

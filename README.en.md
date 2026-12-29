@@ -77,6 +77,8 @@ Group entries by region. Each local record replaces the entire built-in entry of
 
 ## Lists And Offline Queues
 
+`papers --publisher auto` recognizes Emerald (`10.1108/`) and Taylor & Francis (`10.1080/`). You can also pass `--publisher emerald` or `--publisher tandfonline`. Aliases and automatic selection use the same publisher session. Split mixed lists with `instsci queue` first. Confirm access and PDF capture in the visible browser.
+
 `batch`, `papers`, and `publisher-batch` accept UTF-8 TXT/CSV/TSV inputs, normalize DOI links, and deduplicate DOIs. Tables support `doi,title,published,url` columns, with `identifier` and `year` aliases. Titles are passed to the browser workflow.
 
 ```bash

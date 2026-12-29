@@ -79,6 +79,8 @@ instsci jobs resume JOB_ID
 
 ## 文献清单与离线队列
 
+`papers --publisher auto` 可识别 Emerald（`10.1108/`）和 Taylor & Francis（`10.1080/`）。也可分别指定 `--publisher emerald` 或 `--publisher tandfonline`。同一出版社的别名和自动识别共用会话。若清单同时包含两家，请先运行 `instsci queue` 分组。实际全文权限和下载结果仍需在可见浏览器中确认。
+
 `batch`、`papers` 和 `publisher-batch` 共用 TXT/CSV/TSV 输入解析：支持 DOI、doi.org 链接和含一个 DOI 的引文行，按 DOI 去重。CSV/TSV 可用 `doi,title,published,url` 表头；`identifier`、`year`、`标题`、`题名`、`年份` 也可识别。表格中的标题会传递给浏览器下载流程。
 
 混合出版社清单可先离线拆分，全程无需登录或发起下载：

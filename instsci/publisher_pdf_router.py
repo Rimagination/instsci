@@ -10,14 +10,14 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Sequence
-from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
 from .publisher_profiles import PublisherProfile
 
 PDF_LINK_TEXT_MARKERS = ("pdf", "download pdf", "full text pdf", "view pdf")
-PDF_URL_MARKERS = (".pdf", "/pdf", "/epdf", "/pdfdirect", "/pdfft", "download=true")
+PDF_URL_MARKERS = (".pdf", "/pdf", "/epdf", "/pdfdirect", "/pdfft", "/article-pdf/", "download=true")
 PDF_JS_DEFAULT_URL_RE = re.compile(
     r"PDFViewerApplicationOptions\.set\(\s*['\"]defaultUrl['\"]\s*,\s*['\"]([^'\"]+)['\"]",
     flags=re.IGNORECASE,
@@ -196,6 +196,22 @@ def is_supplementary_url(profile: PublisherProfile, url: str) -> bool:
 
 
 def belongs_to_current_article(profile: PublisherProfile, url: str, *, doi: str, source_url: str = "") -> bool:
+    if profile.name in {"Emerald", "Taylor & Francis"}:
+        parsed = urlparse(urljoin(source_url, url))
+        if not profile.matches_host(parsed.hostname or ""):
+            return False
+        path = unquote(parsed.path).lower().rstrip("/")
+        if profile.name == "Taylor & Francis":
+            return path in {f"/doi/{route}/{doi.lower()}" for route in ("pdf", "epdf")}
+        if "/article-pdf/" in path:
+            # Silverchair article and PDF paths share the journal slug, not the asset ID.
+            source = urlparse(source_url)
+            if profile.matches_host(source.hostname or ""):
+                journal = re.match(r"^/([^/]+)/article(?:-abstract)?/", source.path.lower())
+                if journal:
+                    return path.startswith(f"/{journal[1]}/article-pdf/")
+            return True
+        return path.endswith(f"/doi/{doi.lower()}/full/pdf")
     if profile.name.lower() == "aps":
         lower = url.lower()
         host = (urlparse(url).hostname or "").lower()

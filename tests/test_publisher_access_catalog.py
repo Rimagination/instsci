@@ -1,9 +1,11 @@
+import asyncio
+import json
 import unittest
 
 from typer.testing import CliRunner
 
 from instsci.cli import app
-from instsci.publisher_profiles import get_publisher_profile, list_publisher_profiles
+from instsci.publisher_profiles import get_publisher_profile, list_publisher_profiles, publisher_profile_key
 
 
 class FakeResponse:
@@ -37,6 +39,30 @@ class FakeSession:
 
 
 class PublisherAccessCatalogTests(unittest.TestCase):
+    def test_profile_aliases_roundtrip_to_one_registry_and_broker_key(self):
+        from instsci.session_broker import broker_key
+
+        for key in list_publisher_profiles():
+            profile = get_publisher_profile(key)
+            for alias in (profile.name, key, *profile.aliases):
+                with self.subTest(alias=alias):
+                    self.assertEqual(publisher_profile_key(alias), key)
+                    self.assertEqual(broker_key(alias), key)
+
+    def test_mcp_catalog_and_matrix_resolve_new_aliases(self):
+        from instsci.mcp_server import get_publisher_access_catalog, get_publisher_browser_verification_matrix
+
+        for alias, key in (("T&F", "tandfonline"), ("Emerald Publishing", "emerald")):
+            entry = json.loads(asyncio.run(get_publisher_access_catalog(alias)))["publisher"]
+            verdict = json.loads(asyncio.run(get_publisher_browser_verification_matrix(alias)))["publisher"]
+            self.assertEqual(entry["profile_key"], key)
+            self.assertEqual(verdict["profile_key"], key)
+            self.assertEqual(entry["verification"]["sample_doi"], verdict["sample_doi"])
+            if verdict["state"] == "not_run":
+                self.assertFalse(verdict["browser_verified"])
+                self.assertEqual(verdict["status"], "pending")
+                self.assertEqual(verdict["observed_pdf_candidates"], [])
+
     def test_access_catalog_covers_every_publisher_profile(self):
         from instsci.publisher_access import load_publisher_access_catalog
 
@@ -61,6 +87,11 @@ class PublisherAccessCatalogTests(unittest.TestCase):
         self.assertEqual(matrix["verdict_source"], "InstSci built-in CloakBrowser workflow")
         self.assertIn("not HTTP preflight", matrix["scope"])
         self.assertEqual(matrix["summary"]["total_count"], len(list_publisher_profiles()))
+        self.assertEqual(matrix["summary"]["pending_count"], len(matrix["summary"]["pending_publishers"]))
+        self.assertEqual(
+            set(matrix["summary"]["browser_verified_publishers"]),
+            {key for key, entry in matrix["publishers"].items() if entry["browser_verified"]},
+        )
         self.assertEqual(
             matrix["summary"]["browser_verified_count"],
             sum(1 for entry in matrix["publishers"].values() if entry["browser_verified"]),

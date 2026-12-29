@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .config import DEFAULT_BASE_DIR
+from .publisher_profiles import publisher_profile_key
 
 
 BROKER_ROOT = DEFAULT_BASE_DIR / "brokers"
@@ -36,7 +37,11 @@ class BrokerState:
 
 
 def broker_key(publisher: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in publisher.strip().lower())
+    try:
+        return publisher_profile_key(publisher)
+    except ValueError:
+        # Keep standalone broker names usable outside the publisher registry.
+        return "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in publisher.strip().lower())
 
 
 def broker_dir(publisher: str) -> Path:

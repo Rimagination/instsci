@@ -32,9 +32,9 @@
     "downloads\\publisher_elsevier_direct_pdf_probe_20260607\\probe.json"
   ],
   "summary": {
-    "total_count": 21,
+    "total_count": 23,
     "browser_verified_count": 19,
-    "pending_count": 1,
+    "pending_count": 3,
     "browser_verified_publishers": [
       "acm",
       "acs",
@@ -57,7 +57,9 @@
       "world-scientific"
     ],
     "pending_publishers": [
-      "elsevier"
+      "elsevier",
+      "emerald",
+      "tandfonline"
     ],
     "unsupported_count": 1,
     "unsupported_publishers": [
@@ -609,6 +611,44 @@
       "diagnostic_path": "",
       "source_run": "downloads\\publisher_world_after_banner_fix_205456\\primary\\summary.json",
       "success_note": "Institution chain is learned and persisted: Institutional Access, Tsinghua selection/SSO, Terms Yes, institutional banner recognition, PDF/EPUB button, and World Scientific PDF viewer capture. The downloaded PDF text matched the DOI record."
+    },
+    "emerald": {
+      "profile_key": "emerald",
+      "display_name": "Emerald",
+      "sample_doi": "10.1108/BPMJ-04-2024-0286",
+      "browser_verified": false,
+      "status": "pending",
+      "reason": "visible_browser_verification_required",
+      "state": "not_run",
+      "article_url": "",
+      "final_url": "",
+      "final_host": "",
+      "observed_pdf_candidates": [],
+      "observed_route_kind": "",
+      "captured_pdf_size_bytes": 0,
+      "verified_text_match": false,
+      "identity_persistence": [],
+      "diagnostic_path": "",
+      "source_run": ""
+    },
+    "tandfonline": {
+      "profile_key": "tandfonline",
+      "display_name": "Taylor & Francis",
+      "sample_doi": "10.1080/2159676X.2019.1628806",
+      "browser_verified": false,
+      "status": "pending",
+      "reason": "visible_browser_verification_required",
+      "state": "not_run",
+      "article_url": "",
+      "final_url": "",
+      "final_host": "",
+      "observed_pdf_candidates": [],
+      "observed_route_kind": "",
+      "captured_pdf_size_bytes": 0,
+      "verified_text_match": false,
+      "identity_persistence": [],
+      "diagnostic_path": "",
+      "source_run": ""
     }
   },
   "source_reports": [

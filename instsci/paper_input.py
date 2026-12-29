@@ -109,12 +109,12 @@ def write_publisher_queue(parsed: PaperInput, output: Path) -> dict:
     Prefix inference is an offline routing hint, with no access verdict. Use a
     new directory so an earlier queue or the user's input cannot be overwritten.
     """
-    from .publisher_profiles import PUBLISHER_PROFILES, infer_publisher_profile
+    from .publisher_profiles import infer_publisher_profile, publisher_profile_key
 
     groups = {}
-    keys = {profile: key for key, profile in PUBLISHER_PROFILES.items()}
     for record in parsed.records:
-        key = keys.get(infer_publisher_profile(record.doi), "unknown")
+        profile = infer_publisher_profile(record.doi)
+        key = publisher_profile_key(profile.name) if profile else "unknown"
         groups.setdefault(key, []).append(record)
 
     output = Path(output).resolve()

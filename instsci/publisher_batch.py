@@ -3794,15 +3794,18 @@ class PublisherBatchDownloader:
         return any(alias.lower() in lower for alias in self.institution_aliases if alias)
 
     def _is_success_article_url(self, url: str) -> bool:
-        lower = url.lower()
+        parsed = urlparse(url.lower())
+        if self.profile.base_domains and not self.profile.matches_host(parsed.hostname or ""):
+            return False
         if self.profile.name.lower() == "aps":
-            parsed = urlparse(lower)
             host = parsed.netloc
             path = parsed.path
             if host.endswith("link.aps.org") and path.startswith("/doi/"):
                 return True
             return host.endswith("journals.aps.org") and ("/abstract/" in path or "/pdf/" in path)
-        return any(marker in lower for marker in self.profile.success_url_markers)
+        # SSO redirect parameters can contain a complete article URL.
+        location = (parsed.hostname or "") + parsed.path
+        return any(marker in location for marker in self.profile.success_url_markers)
 
     @staticmethod
     def _title(page: Any) -> str:

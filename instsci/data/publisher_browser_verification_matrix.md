@@ -2,9 +2,8 @@
 
 Source of truth: InstSci built-in CloakBrowser workflow. HTTP preflight reports are not final capability verdicts.
 
-Generated: 2026-06-07
-Verified: 19/21 publishers
-Pending: 1; Unsupported: 1
+Last browser runs on 2026-06-07. The registry now includes two additional profiles awaiting their first run.
+Verified 19 of 23 publishers. Three pending and one unsupported.
 
 | Publisher | Verdict | DOI | Route kind | Candidate / final URL | Notes |
 |---|---:|---|---|---|---|
@@ -15,6 +14,7 @@ Pending: 1; Unsupported: 1
 | annual-reviews | verified | 10.1146/annurev-phyto-011325-012824 | doi_pdf_to_docserver | https://annualreviews.org/doi/pdf/10.1146/annurev-phyto-011325-012824 | OpenAthens path was selected automatically, Tsinghua SSO/2FA was completed manually in visible CloakBrowser, and the Annual Reviews docserver PDF was captured. |
 | aps | unsupported | 10.1103/PhysRevLett.128.161102 | pdf_path | https://journals.aps.org/prl/pdf/10.1103/PhysRevLett.128.161102 | APS article/PDF routes were discovered, but this publisher is marked unsupported for the reusable institutional-login workflow. The article page exposes /login_inst_user for institution-provided username/password, while OpenAthens/WebVPN/CARSI-style routes tested with Tsinghua did not authorize the sample PDF. Do not click the PRL navigation item named Accepted; use only the article PDF route for open-access APS content. |
 | copernicus | verified | 10.5194/acp-24-1-2024 | direct_pdf | https://acp.copernicus.org/articles/24/1/2024/acp-24-1-2024.pdf | PDF captured |
+| emerald | pending | 10.1108/BPMJ-04-2024-0286 | | | No visible browser run recorded. |
 | elsevier | pending | 10.1016/j.watres.2024.121507 | pii_pdfft_to_signed_asset | https://www.sciencedirect.com/science/article/pii/S0043135424004093/pdfft | ScienceDirect route is learned: DOI -> PII article -> /pdfft -> signed pdf.sciencedirectassets.com main.pdf when entitlement exists. Tsinghua SSO returned through auth.elsevier.com/ShibAuth/deliverInstCredentials, and earlier retry reached a signed main.pdf asset URL. The current blocker is ScienceDirect Cloudflare challenge on the PDF route; it remained on "Are you a robot?" during the 2026-06-07 retry, so no PDF bytes were captured. |
 | frontiers | verified | 10.3389/fmicb.2026.1831710 | pdf_path | https://www.frontiersin.org/articles/10.3389/fmicb.2026.1831710/pdf | PDF captured |
 | ieee | verified | 10.1109/jstqe.2026.3687110 | ieee_stamp_pdf | https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?tp=&isnumber=&arnumber=11493918 | IEEE verified through institutional access: article page -> Institutional Sign In -> Tsinghua University(OpenAthens) -> Tsinghua SSO/2FA in visible CloakBrowser -> returned through tlink.lib.tsinghua.edu.cn -> PDF button /stamp/stamp.jsp?tp=&arnumber=11493918 -> PDF captured and text matched the DOI record. |
@@ -27,10 +27,13 @@ Pending: 1; Unsupported: 1
 | rsc | verified | 10.1039/d5cp03829d | rsc_articlepdf | https://pubs.rsc.org/en/content/articlepdf/2026/cp/d5cp03829d | PDF captured |
 | science | verified | 10.1126/sciadv.adp3964 | doi_epdf | https://www.science.org/doi/epdf/10.1126/sciadv.adp3964 | PDF captured |
 | springer | verified | 10.1038/s41586-020-2649-2 | direct_pdf | https://www.nature.com/articles/s41586-020-2649-2.pdf | PDF captured |
+| tandfonline | pending | 10.1080/2159676X.2019.1628806 | | | No visible browser run recorded. |
 | wiley | verified | 10.1002/adfm.202525261 | doi_pdfdirect | https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/adfm.202525261 | PDF captured |
 | world-scientific | verified | 10.1142/s0218194026500348 | worldscientific_reader_pdf_viewer | https://www.worldscientific.com/doi/reader/10.1142/S0218194026500348 | Institution chain is learned and persisted: Institutional Access, Tsinghua selection/SSO, Terms Yes, institutional banner recognition, PDF/EPUB button, and World Scientific PDF viewer capture. The downloaded PDF text matched the DOI record. |
 
 ## Pending Follow-up
+
+- For emerald and tandfonline, run each sample in the visible publisher broker and record screenshots before assigning a verdict.
 
 - elsevier: ScienceDirect route is learned: DOI -> PII article -> /pdfft -> signed pdf.sciencedirectassets.com main.pdf when entitlement exists. Tsinghua SSO returned through auth.elsevier.com/ShibAuth/deliverInstCredentials, and earlier retry reached a signed main.pdf asset URL. The current blocker is ScienceDirect Cloudflare challenge on the PDF route; it remained on "Are you a robot?" during the 2026-06-07 retry, so no PDF bytes were captured.
 

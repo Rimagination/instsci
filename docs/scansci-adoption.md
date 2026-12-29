@@ -1,5 +1,14 @@
 # 从 ScanSci PDF 借鉴的改进
 
+## 2026-12-29 出版社与学校配置
+
+本轮对照 ScanSci PDF [1.21.0 的发布代码](https://github.com/Rimagination/scansci-pdf/tree/11098f3) 和 [main 快照](https://github.com/Rimagination/scansci-pdf/tree/4d7bf49)。参考其[按出版社统一会话名称的改动](https://github.com/Rimagination/scansci-pdf/pull/104)，InstSci 让离线队列、CLI、MCP、任务恢复与浏览器会话使用同一份别名映射。用 `tandf`、`Taylor & Francis` 或对应 DOI 发起任务，都指向 `tandfonline`。
+
+- 参考 [Taylor & Francis 路由](https://github.com/Rimagination/scansci-pdf/blob/4d7bf49/src/scansci_pdf/publisher_strategies/tandfonline.py)，识别 `10.1080/`，保留 DOI 大小写。Emerald 的 `10.1108/` 通过 DOI 进入文章页，按[新版平台](https://www.emeraldgrouppublishing.com/emeralds-partnership-silverchair-faqs)的实际链接发现 PDF。两家的样例仅完成 DOI 重定向预检，下载验证见[浏览器记录](../instsci/data/publisher_browser_verification_matrix.md)。
+- 根据[上海外国语大学图书馆的校外访问说明](https://lib.shisu.edu.cn/en/2025/1020/c335a1277883/page.htm)补充 WebVPN 入口。内置学校表保留缓存，用户的 `~/.instsci/schools.json` 每次查询重新读取，更新学校配置无需重装软件或重启 MCP。
+
+## 2026-09-08 队列与重试
+
 对照日期：2026-09-08。ScanSci PDF 远端 `main` 为 `3172af6`，最近功能版本为 `1.16.0`（`0034024`）。InstSci 基线为 `836cd6b`，工作区已有的附件、broker、Elsevier 改动也纳入现状判断。本轮以读取源码为依据；未执行论文下载或发布新版。
 
 ## 借鉴顺序

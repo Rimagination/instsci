@@ -11,10 +11,48 @@ from instsci.publisher_profiles import (
     SPRINGER_PROFILE,
     WILEY_PROFILE,
     get_publisher_profile,
+    infer_publisher_profile_from_url,
 )
 
 
 class PublisherPdfRouterTests(unittest.TestCase):
+    def test_emerald_uses_published_asset_links_not_guessed_filenames(self):
+        profile = get_publisher_profile("emeraldinsight")
+        doi = profile.sample_dois[0]
+        article = "https://www.emerald.com/bpmj/article/31/6/2094/1249294/title"
+        self.assertIs(infer_publisher_profile_from_url(article), profile)
+        self.assertEqual(profile.article_url(doi), f"https://doi.org/{doi}")
+        self.assertEqual(build_pdf_candidates(profile, doi, source_url=article), [])
+        discovered = discover_pdf_candidates_from_html(
+            '<meta name="citation_pdf_url" content="/bpmj/article-pdf/31/6/123/paper.pdf">'
+            '<a href="/bpmj/article-pdf/31/6/123/paper.pdf">PDF</a>'
+            '<a href="/bpmj/article-pdf/31/6/123/supplementary.pdf">Extra</a>'
+            '<a href="/other/article-pdf/123/other.pdf">Related</a>'
+            '<a href="https://example.org/bpmj/article-pdf/ad.pdf">PDF</a>',
+            article,
+        )
+        self.assertEqual(build_pdf_candidates(profile, doi, source_url=article, discovered_urls=discovered),
+                         ["https://www.emerald.com/bpmj/article-pdf/31/6/123/paper.pdf"])
+
+    def test_tandf_preserves_doi_case_and_ignores_other_articles_and_supplements(self):
+        profile = get_publisher_profile("tandf")
+        doi = profile.sample_dois[0]
+        article = f"https://www.tandfonline.com/doi/full/{doi}"
+        self.assertEqual(profile.article_url(doi), article)
+        self.assertIs(infer_publisher_profile_from_url(article), profile)
+        pdf = f"https://www.tandfonline.com/doi/pdf/{doi}"
+        candidates = build_pdf_candidates(profile, doi, source_url=article, discovered_urls=[
+            pdf, pdf + "?needAccess=true", pdf + "9", f"/doi/suppl/{doi}/extra.pdf",
+            f"https://fake-tandfonline.com/doi/pdf/{doi}",
+        ])
+        self.assertEqual(candidates, [pdf, pdf + "?needAccess=true"])
+
+    def test_inference_ignores_embedded_target_urls(self):
+        for url in ("https://id.example/login?return=https://www.tandfonline.com/doi/full/10.1080/x",
+                    "https://notemerald.com/insight/content/doi/10.1108/x",
+                    "https://example.org/journal/article/123"):
+            self.assertIsNone(infer_publisher_profile_from_url(url))
+
     def test_elsevier_pii_routes_to_pdfft_first_and_filters_mmc(self):
         candidates = build_pdf_candidates(
             ELSEVIER_PROFILE,
